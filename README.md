@@ -38,8 +38,10 @@ confirmed yet: a full playthrough of the campaign on this version, and an online
 `Setup.cmd` does the same without the launcher. The game goes to `%LOCALAPPDATA%\MOHF-Native` unless you choose another
 folder.
 
-**Updating:** unpack the new release and run **Set up** again. It rebuilds only what changed. Saves, settings and HQ
-music are kept.
+**Updating:** press **Check for updates** in the launcher, then **Get** the new version. The launcher downloads it from this
+project's GitHub releases, restarts and rebuilds only what changed in the game. Saves, settings and HQ music are kept. It
+looks for updates only when you press the button. (1.0.0-beta2 and older can't do this: unpack the new release into a new
+folder and press **UPDATE** on the **Set up** page.)
 
 **Sharing:** share the release zip, never your game folder. The built `mohf_native.exe` contains the game's program, and
 `game\` is your disc.

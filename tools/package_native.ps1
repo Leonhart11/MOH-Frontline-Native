@@ -48,7 +48,7 @@ Put "$repo\tools" '.' 'Setup.cmd'
 Put $repo '.' 'README.md', 'LICENSE'
 
 # what the setup compiles on the player's PC
-Put "$repo\native" 'native' 'setup_native.ps1', 'build_native.py', 'apply_inject.py', 'optimize_chunks.py', 'region_native.py', 'inject_native.txt', 'version.txt'
+Put "$repo\native" 'native' 'setup_native.ps1', 'update.ps1', 'build_native.py', 'apply_inject.py', 'optimize_chunks.py', 'region_native.py', 'inject_native.txt', 'version.txt'
 Put "$repo\native\host" 'native\host' '*.c', '*.h', '*.inc'
 Put "$repo\native\gx" 'native\gx' '*.c', '*.h', '*.inc'
 if ($Profile) { Copy-Item -LiteralPath $Profile -Destination "$stage\native\native_pgo.profdata" }

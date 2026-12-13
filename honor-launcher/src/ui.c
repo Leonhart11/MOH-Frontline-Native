@@ -385,6 +385,47 @@ static void setup_start(Game *g, const char *disc, const char *dir) {
     if (!proc_start(cmd, g_root, err, sizeof err)) { status("%s", err); return; }
     ini_set(g_cfg, g->id, "SetupFolder", dir); su.on = 1;
 }
+/* the disc chosen here, or the one the game was made from */
+static void setup_disc(Game *g, const char *dir, char *disc, int cap) {
+    ini_gets(g_cfg, g->id, "Disc", "", disc, cap); if (!disc[0]) read_line(dir, "disc.txt", disc, cap);
+    const char *d = disc; if ((unsigned char)d[0] == 0xEF && (unsigned char)d[1] == 0xBB) memmove(disc, d + 3, strlen(d + 3) + 1);   /* (PowerShell's byte order mark) */
+}
+
+/* ---- updates (native/update.ps1): look for a newer release on GitHub, swap it in, restart, and run the setup ---- */
+static struct { int on, pct; char msg[256], err[300], ver[40]; } up;      /* on: 1 looking, 2 installing */
+static void update_start(int install) {
+    char cmd[PATHMAX * 3], err[256], root[PATHMAX], p[PATHMAX + 64]; snprintf(p, sizeof p, "%s/native/update.ps1", g_root);
+    if (!plat_exists(p)) { status("This copy of the launcher came without the update files.", 0); return; }
+    if (proc_running()) { status("Wait until the current task is done.", 0); return; }
+    snprintf(root, sizeof root, "%s", g_root);
+#ifdef _WIN32
+    for (char *q = root; *q; q++) if (*q == '/') *q = '\\';
+    snprintf(cmd, sizeof cmd, "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\\native\\update.ps1\" -Root \"%s\" %s", root, root, install ? "-Install" : "-Check");
+#else
+    snprintf(cmd, sizeof cmd, "\"%s/native/update_test.sh\" %s", root, install ? "-Install" : "-Check");
+#endif
+    up.pct = 0; up.err[0] = 0; snprintf(up.msg, sizeof up.msg, "Starting the update...");
+    if (!proc_start(cmd, g_root, err, sizeof err)) { status("%s", err); return; }
+    up.on = install ? 2 : 1; if (!install) up.ver[0] = 0; else { su.done = 0; g_page = P_SETUP; }
+}
+static void update_poll(void) {
+    if (!up.on) return;
+    int run = proc_running(), p, none = 0; char l[600];
+    while (proc_read_line(l, sizeof l)) {
+        if (!strncmp(l, "error:", 6)) { if (!up.err[0]) snprintf(up.err, sizeof up.err, "%s", l + 7); }
+        else if (!strncmp(l, "new: ", 5)) snprintf(up.ver, sizeof up.ver, "%s", l + 5);
+        else if (!strcmp(l, "none")) none = 1;
+        else if (l[0] == '[' && sscanf(l + 1, "%d%%", &p) == 1) { const char *b = strchr(l, ']'); up.pct = p < 0 ? 0 : p > 100 ? 100 : p; if (b && b[1]) snprintf(up.msg, sizeof up.msg, "%s", b + 2); }
+    }
+    if (run) return;
+    int was = up.on; up.on = 0;
+    if (proc_exit_code() || up.err[0]) { if (!up.err[0]) snprintf(up.err, sizeof up.err, was == 1 ? "Couldn't look for updates." : "The update was stopped."); if (was == 1) status("%s", up.err); return; }
+    if (was == 1) { if (up.ver[0]) status("Version %s is available.", up.ver); else status(none ? "You have the newest version." : "Couldn't look for updates.", 0); return; }
+    if (up.pct < 100) { status("You have the newest version.", 0); up.ver[0] = 0; return; }          /* (taken back meanwhile) */
+    char exe[PATHMAX + 64], err[256]; snprintf(exe, sizeof exe, "%s/HonorLauncher.exe", g_root);
+    ini_seti(g_cfg, "Launcher", "AfterUpdate", 1);
+    if (plat_run(exe, "", g_root, err, sizeof err)) g_quit = 1; else snprintf(up.err, sizeof up.err, "Updated. Close the launcher and start it again.");
+}
 static void setup_poll(void) {
     if (!su.on) return;
     int run = proc_running(); char l[600]; while (proc_read_line(l, sizeof l)) setup_line(l);
@@ -403,9 +444,7 @@ static void setup_page(void) {
     eyebrow(x, y, "FRONTLINE  ·  SETUP"); T(F_BOLD, 40, 0, x, y + 22, C_PAPER, "Set up the game");
     if (!setup_have()) { TWRAP(F_REG, 16, 26, x, y + 78, 800, C_TEXT2, "This copy of the launcher came without the setup files (the native and kit folders). Unpack the whole release, or choose a game folder that is already set up on the Game files page."); return; }
     TWRAP(F_REG, 16, 26, x, y + 78, w, C_TEXT2, "The game is built on this PC from your own disc (USA, GMFE69). It takes a few minutes on a fast PC and up to an hour on a slow laptop, downloads the compiler once, and needs about 4 GB. Saves and settings are kept when you run it again.");
-    ini_gets(g_cfg, g->id, "Disc", "", disc, sizeof disc); setup_dir(g, dir, sizeof dir);
-    if (!disc[0]) read_line(dir, "disc.txt", disc, sizeof disc);
-    { const char *d = disc; if ((unsigned char)d[0] == 0xEF && (unsigned char)d[1] == 0xBB) memmove(disc, d + 3, strlen(d + 3) + 1); }   /* (PowerShell's byte order mark) */
+    setup_dir(g, dir, sizeof dir); setup_disc(g, dir, disc, sizeof disc);
     float yy = y + 200;
     R(x, yy, w, 216, 4, HEX(0x1b1a15, 225)); FR(x, yy, w, 216, 4, 1, HEX(0x3a362a, 255));
     eyebrow(x + 24, yy + 20, "YOUR DISC (.ISO, .GCM, .CISO, OR MOH2RELGC.ELF OF AN EXTRACTED DISC)");
@@ -421,6 +460,13 @@ static void setup_page(void) {
             ini_set(g_cfg, g->id, "SetupFolder", d); } }
     yy += 236;
     int upd = setup_update(g, v0, v1, sizeof v0);
+    if (up.on == 2 || (up.err[0] && !su.on && !su.done)) {
+        char lb[64]; snprintf(lb, sizeof lb, up.on ? "UPDATING  ·  %d%%" : "UPDATE NOT FINISHED", up.pct); eyebrow(x, yy + 4, lb);
+        R(x, yy + 32, w - 220, 8, 4, HEX(0x12110d, 255)); if (up.pct > 0) RH(x, yy + 32, (w - 220) * up.pct / 100.f, 8, 4, acc2, acc);
+        TWRAP(F_MONO, 12.5f, 20, x, yy + 54, w - 220, up.err[0] ? C_WARN : C_TEXT2, up.err[0] ? up.err : up.msg);
+        if (!up.on && button(604, x + w - 190, yy, 190, 54, "OK", 0, 1)) up.err[0] = 0;
+        return;
+    }
     if (su.on) { if (button(603, x + w - 190, yy, 190, 54, "Stop", 0, 1)) proc_kill(); }
     else if (button(602, x + w - 190, yy, 190, 54, upd ? "UPDATE" : setup_made(dir) && g->state == G_READY ? "RUN AGAIN" : "START SETUP", 1, disc[0] && !proc_running())) setup_start(g, disc, dir);
     if (su.on || su.done) {
@@ -431,7 +477,14 @@ static void setup_page(void) {
     } else if (upd) { char t[200]; if (v0[0]) snprintf(t, sizeof t, "This release is %s; your game was built from %s.", v1, v0); else snprintf(t, sizeof t, "The last setup didn't finish. Run it again to get %s.", v1); T(F_MED, 15, 0, x, yy + 18, C_WARN, t); }
     else T(F_REG, 14, 0, x, yy + 18, C_DIM, "The built game contains the game's own program: keep it to yourself and share this release instead.");
 }
-void ui_first_page(void) { if (g_games[0].state != G_READY && setup_have()) g_page = P_SETUP; }
+void ui_first_page(void) {
+    Game *g = &g_games[0]; if (g->state != G_READY && setup_have()) g_page = P_SETUP;
+    if (!ini_geti(g_cfg, "Launcher", "AfterUpdate", 0)) return;
+    ini_seti(g_cfg, "Launcher", "AfterUpdate", 0);
+    char v0[64], v1[64], dir[PATHMAX], disc[PATHMAX]; if (!setup_update(g, v0, v1, sizeof v0)) { status("The launcher is up to date.", 0); return; }
+    g_page = P_SETUP; setup_dir(g, dir, sizeof dir); setup_disc(g, dir, disc, sizeof disc);
+    if (disc[0]) setup_start(g, disc, dir);                         /* the game follows by itself */
+}
 
 /* HQ music importer (tools/music/import_hq.cmd in the repo): run it, follow its "[tag] ..." progress lines */
 static struct { int on, pieces, done_code; float frac; char phase[16], last[256], first_err[256]; } imp;
@@ -561,7 +614,8 @@ static void sidebar(void) {
     for (int k = 0; k < 5; k++) { float a0 = -1.5708f + k * 1.2566f; gfx_line(C, X(ex + 19), X(ey + 20), X(ex + 19 + 8.5f * cosf(a0)), X(ey + 20 + 8.5f * sinf(a0)), 4.2f * S, acc); }
     gfx_circle(C, X(ex + 19), X(ey + 20), X(4), acc);
     T(F_SEMI, 19.5f, .4f, 26, 80, C_PAPER, "Honor Launcher");
-    T(F_REG, 12, 0, 26, 108, C_DIM, "native recomp · 0.3.1");
+    { static char ver[80]; if (!ver[0]) { char v[40]; read_line(g_root, "native/version.txt", v, sizeof v); snprintf(ver, sizeof ver, v[0] ? "version %s" : "native recomp", v); }
+      T(F_REG, 12, 0, 26, 108, C_DIM, ver); }
     float y = 155;
     for (int i = 0; i < P_COUNT; i++) {
         if (i == P_SAVES) { gfx_line(C, X(22), X(y + 8), X(198), X(y + 8), 1, C_LINE); y += 18; }
@@ -572,7 +626,8 @@ static void sidebar(void) {
         if (hov) { hot_id = 100 + i; if (mclick) ui_set_page(i); }
         y += 42;
     }
-    if (button(20, 26, 854, 166, 36, "Check for updates", 0, 1)) status("Updates aren't hooked up yet.", 0);
+    { char lb[64]; snprintf(lb, sizeof lb, up.on == 1 ? "Checking..." : up.on == 2 ? "Updating..." : up.ver[0] ? "Get %s" : "Check for updates", up.ver);
+      if (button(20, 26, 854, 166, 36, lb, up.ver[0] && !up.on, !up.on && !proc_running())) update_start(up.ver[0] != 0); }
     T(F_REG, 12, 0, 26, 902, C_DIM, "Unofficial fan project."); T(F_REG, 12, 0, 26, 918, C_DIM, "Your own disc required.");
 }
 
@@ -662,7 +717,7 @@ int ui_frame(Image *canvas, float scale) {
     gfx_clear(C, C_BG);
     hot_id = 0;
     background();
-    setup_poll();
+    setup_poll(); update_poll();
     switch (g_page) {
     case P_PLAY: play_page(); break;
     case P_GRAPHICS: settings_page("Graphics", "Picture and frame rate. Changes apply the next time the game starts.", set_gfx, sizeof set_gfx / sizeof set_gfx[0]); break;

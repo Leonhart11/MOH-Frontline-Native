@@ -41,6 +41,7 @@ $DolSha = 'a23783816c14a44c7432badf89ebac29440ae2c214c6cbebcc309c66ff921f52'   #
 
 if ((Test-Path -LiteralPath $exe) -and -not (Test-Path -LiteralPath "$Data\.made-by-setup")) {     # (before anything is written there)
     Write-Host "error: $Data already holds a game that this setup did not make. Choose another folder."; exit 1 }
+if (Test-Path -LiteralPath "$Root\update\old") { Remove-Item -LiteralPath "$Root\update" -Recurse -Force -ErrorAction SilentlyContinue }      # what update.ps1 replaced
 $log = "$Data\setup.log"
 Set-Content -LiteralPath $log -Value "setup $(Get-Date -Format s)" -Encoding UTF8
 function Say([string]$m) { Write-Host $m; Add-Content -LiteralPath $log -Value $m -Encoding UTF8 }

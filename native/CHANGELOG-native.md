@@ -40,6 +40,10 @@ Status as of 2026-12-12. Everything up to the online work of 2026-12-13 00:49 UT
 
 ## Change log
 
+### 1.0.0-beta3 (2026-12-12)
+
+- The launcher's Check for updates button works: it finds the newest GitHub release, downloads it (SHA-256 checked), swaps the release's files, restarts and runs the setup (`native/update.ps1`). The launcher shows the release's version.
+
 ### 1.0.0-beta2 (2026-12-12)
 
 - Launcher: fixed an out-of-bounds read in `sample()` (gfx.c) when the Play page draws its tilted photos at less than about 1.6x scale; the likely cause of a crash on a player's PC at every start after setup.
