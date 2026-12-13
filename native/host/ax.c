@@ -79,6 +79,7 @@ static s16 acc_sample(u16 *pb, u32 *cur)
 #define SINC_TAPS 16
 #define SINC_PH 256
 static float sinc_tab[SINC_PH + 1][SINC_TAPS];
+double net_sin(double x); double net_cos(double x);       /* (the same bits on every PC: net.c) */
 static void sinc_init(void)
 {
     const double c = 0.47;                        /* cutoff: 0.47 of the input rate (just under its Nyquist) */
@@ -86,8 +87,8 @@ static void sinc_init(void)
         double fr = (double)p / SINC_PH, sum = 0;
         for (int k = 0; k < SINC_TAPS; k++) {
             double x = (k - (SINC_TAPS / 2 - 1)) - fr;      /* tap k sits at x input samples from the output point */
-            double t = 2 * c * x, sn = fabs(t) < 1e-9 ? 1.0 : sin(M_PI * t) / (M_PI * t);
-            double w = 0.42 + 0.5 * cos(M_PI * x / (SINC_TAPS / 2)) + 0.08 * cos(2 * M_PI * x / (SINC_TAPS / 2));   /* Blackman */
+            double t = 2 * c * x, sn = fabs(t) < 1e-9 ? 1.0 : net_sin(M_PI * t) / (M_PI * t);
+            double w = 0.42 + 0.5 * net_cos(M_PI * x / (SINC_TAPS / 2)) + 0.08 * net_cos(2 * M_PI * x / (SINC_TAPS / 2));   /* Blackman */
             if (fabs(x) >= SINC_TAPS / 2) w = 0;
             sinc_tab[p][k] = (float)(2 * c * sn * w); sum += sinc_tab[p][k];
         }

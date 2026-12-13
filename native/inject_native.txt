@@ -9,6 +9,10 @@
 # last input samples, which are the soundtrack's while it plays; put them back (mohf_music.c, the crackle).
 80168A60 { extern void mohf_music_pre(unsigned int, unsigned int, unsigned int); unsigned int o_ = mem_read32(ctx, ctx->gpr[4]); mohf_music_pre(ctx->gpr[3], mem_read32(ctx, o_ - 8u), mem_read32(ctx, o_ - 4u)); }
 80168E80 { extern int mohf_music_fixpre(unsigned int, unsigned int *, unsigned int *); unsigned int a_[2], o_[2]; int n_ = mohf_music_fixpre(ctx->gpr[28], a_, o_); for (int i_ = 0; i_ < n_; i_++) if (mem_read32(ctx, a_[i_]) != o_[i_]) mem_write32(ctx, a_[i_], o_[i_]); }
+# HQ music at 32 kHz: the game's resampler (rsflc, straight lines from the 22050 Hz streams to the 32000 Hz mix) dulls the
+# treble; while it reads only the soundtrack, mohf_music_rsf writes the soundtrack's own 32 kHz copy instead, and the
+# position bookkeeping rsflc would do is done here (mohf_music.c; MOHF_HQ32=0 = the game's own conversion).
+80167510 { extern int mohf_music_rsf(unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, const unsigned int *, unsigned int, float *); int n_ = (int)ctx->gpr[3]; if (n_ > 0 && n_ <= 4096) { static unsigned int b_[8200]; static float f_[4096]; unsigned int in_ = ctx->gpr[4], ip_ = mem_read32(ctx, ctx->gpr[6]), fr_ = mem_read32(ctx, ctx->gpr[7]) >> 16, st_ = ((ctx->gpr[8] & 0xFFFFu) << 16) | (ctx->gpr[9] >> 16); unsigned long long e_ = (unsigned long long)fr_ + (unsigned long long)(n_ - 1) * st_; unsigned long long c_ = (e_ >> 16) + 2u; if (c_ <= 8200u) { for (unsigned int i_ = 0; i_ < (unsigned int)c_; i_++) b_[i_] = mem_read32(ctx, in_ + 4u * (ip_ + i_)); if (mohf_music_rsf((unsigned int)n_, in_, ip_, fr_, st_, b_, (unsigned int)c_, f_)) { for (int i_ = 0; i_ < n_; i_++) { union { float f; unsigned int u; } v_; v_.f = f_[i_]; mem_write32(ctx, ctx->gpr[5] + 4u * (unsigned int)i_, v_.u); } unsigned long long t_ = (unsigned long long)fr_ + (unsigned long long)n_ * st_; mem_write32(ctx, ctx->gpr[6], ip_ + (unsigned int)(t_ >> 16)); mem_write32(ctx, ctx->gpr[7], (unsigned int)(t_ & 0xFFFFu) << 16); ctx->pc = ctx->lr & ~3u; return; } } } }
 # Data/instruction cache maintenance does nothing here (memory is always coherent with the "hardware"), and the
 # generated code leaves to the host after every dcbf/dcbst/dcbi/icbi, i.e. once per 32 bytes: return at once.
 80111850 { ctx->pc = ctx->lr & ~3u; return; }
@@ -22,15 +26,15 @@
 8004E610 { double r_ = ctx->fpr[2]; if (r_ != r_ || r_ > 1.0e4 || r_ < -1.0e4) ctx->fpr[2] = 0.0; }
 # The game's math library (Metrowerks MSL, double precision) runs as emulated PowerPC code: a sin or cos is a few
 # hundred instructions, and particle systems call both for every rotated particle. Use the PC's math library.
-80143790 { ctx->fpr[1] = sin(ctx->fpr[1]); ctx->pc = ctx->lr & ~3u; return; }
-80143228 { ctx->fpr[1] = cos(ctx->fpr[1]); ctx->pc = ctx->lr & ~3u; return; }
-80143868 { ctx->fpr[1] = tan(ctx->fpr[1]); ctx->pc = ctx->lr & ~3u; return; }
-80143000 { ctx->fpr[1] = atan(ctx->fpr[1]); ctx->pc = ctx->lr & ~3u; return; }
-801438E0 { ctx->fpr[1] = acos(ctx->fpr[1]); ctx->pc = ctx->lr & ~3u; return; }
-80143900 { ctx->fpr[1] = asin(ctx->fpr[1]); ctx->pc = ctx->lr & ~3u; return; }
-80143920 { ctx->fpr[1] = atan2(ctx->fpr[1], ctx->fpr[2]); ctx->pc = ctx->lr & ~3u; return; }
+80143790 { extern int g_netsim; if (!g_netsim) { ctx->fpr[1] = sin(ctx->fpr[1]); ctx->pc = ctx->lr & ~3u; return; } }
+80143228 { extern int g_netsim; if (!g_netsim) { ctx->fpr[1] = cos(ctx->fpr[1]); ctx->pc = ctx->lr & ~3u; return; } }
+80143868 { extern int g_netsim; if (!g_netsim) { ctx->fpr[1] = tan(ctx->fpr[1]); ctx->pc = ctx->lr & ~3u; return; } }
+80143000 { extern int g_netsim; if (!g_netsim) { ctx->fpr[1] = atan(ctx->fpr[1]); ctx->pc = ctx->lr & ~3u; return; } }
+801438E0 { extern int g_netsim; if (!g_netsim) { ctx->fpr[1] = acos(ctx->fpr[1]); ctx->pc = ctx->lr & ~3u; return; } }
+80143900 { extern int g_netsim; if (!g_netsim) { ctx->fpr[1] = asin(ctx->fpr[1]); ctx->pc = ctx->lr & ~3u; return; } }
+80143920 { extern int g_netsim; if (!g_netsim) { ctx->fpr[1] = atan2(ctx->fpr[1], ctx->fpr[2]); ctx->pc = ctx->lr & ~3u; return; } }
 80143940 { ctx->fpr[1] = fmod(ctx->fpr[1], ctx->fpr[2]); ctx->pc = ctx->lr & ~3u; return; }
-80143960 { ctx->fpr[1] = pow(ctx->fpr[1], ctx->fpr[2]); ctx->pc = ctx->lr & ~3u; return; }
+80143960 { extern int g_netsim; if (!g_netsim) { ctx->fpr[1] = pow(ctx->fpr[1], ctx->fpr[2]); ctx->pc = ctx->lr & ~3u; return; } }
 801432FC { ctx->fpr[1] = floor(ctx->fpr[1]); ctx->pc = ctx->lr & ~3u; return; }
 # Test hook (MOHF_TEST_SAVE=<seconds>): once, at that time, CScreen::Flip first calls CShellMenu::MemoryCardSaveGame(menu,
 # port 0, save 1, name) the way the menu scripts save (GameMessage, 8008DC98), then runs as usual.
@@ -41,9 +45,11 @@
 # UI tracing (MOHF_UILOG=1): screen loads/activations and control focus in the game's UIS menu system.
 80088770 { extern void host_uilog(CPUState *, int); host_uilog(ctx, 0); }
 8008825C { extern void host_uilog(CPUState *, int); host_uilog(ctx, 1); }
-80087B50 { extern void host_uilog(CPUState *, int); host_uilog(ctx, 2); }
+80087B50 { extern void host_screen_activate(CPUState *); extern void host_uilog(CPUState *, int); host_screen_activate(ctx); host_uilog(ctx, 2); }
 80087CF4 { extern void host_uilog(CPUState *, int); host_uilog(ctx, 3); }
-800889A0 { extern void host_uilog(CPUState *, int); host_uilog(ctx, 4); }
+# (800889A0 = UISInternalLoadScreen: host_screen_load saves and goes to the main menu instead of the end-of-level list)
+800E785C { extern int host_screen_load(CPUState *, u32); if (host_screen_load(ctx, 0x800E785Cu)) return; }
+800889A0 { extern int host_screen_load(CPUState *, u32); extern void host_uilog(CPUState *, int); if (host_screen_load(ctx, 0x800889A0u)) return; host_uilog(ctx, 4); }
 80088120 { extern void host_uilog(CPUState *, int); host_uilog(ctx, 5); }
 # Culling (PC settings): CScene::Draw builds the view frustum used to skip objects (CFrustum::Set, camera in r30) here. Widen its side planes a little
 # beyond the picture (more with widescreen) so things at the screen edges are not dropped early, and push its far plane out by the draw distance
@@ -80,3 +86,93 @@
 8012F1DC { extern void host_gx_check(CPUState*, int); host_gx_check(ctx, 5); }
 8012C3C8 { extern int host_gx_begin(CPUState*); if (host_gx_begin(ctx)) { ctx->pc = ctx->lr & ~3u; return; } }
 8012C4A0 { extern void host_gx_check(CPUState*, int); host_gx_check(ctx, 6); }
+# Uncapped fix: CSoldierObject::UpdateAnimation blends the head towards / away from the player (head tracking:
+# SetHeadTrackPlayer 800A9BB4 sets 17345 = on/off, 17348 = length in frames, 17352 = frames done) and added 1 to the
+# count every frame, so at 144 fps heads snapped round 2.4 times as fast. Count whole 1/60 s ticks instead ...
+800ADBF4 { extern int mohf_uncap_active(void); extern unsigned int mohf_uncap_ticks(void); if (mohf_uncap_active()) { int n_ = (int)ctx->gpr[3] + (int)mohf_uncap_ticks(), e_ = (int)mem_read32(ctx, ctx->gpr[29] + 17348u); ctx->gpr[0] = (u32)(n_ < e_ ? n_ : e_); } }
+# ... and read the blend position between ticks smoothly (count + the part of a tick passed; the same as before at 60 fps).
+800AD3F4 { extern int mohf_uncap_active(void); extern double mohf_uncap_progress(void); if (mohf_uncap_active() && (int)mem_read32(ctx, ctx->gpr[29] + 17352u) < (int)mem_read32(ctx, ctx->gpr[29] + 17348u)) { double c_ = ctx->fpr[1] + mohf_uncap_progress(); if (c_ > ctx->fpr[0]) c_ = ctx->fpr[0]; if (c_ < 0.0) c_ = 0.0; ctx->fpr[1] = (double)(float)c_; } }
+# Uncapped fix: facial morph targets (CAnimMorph::SetBlendTargetWeight; weights 17116/17120) fade in and out by a fixed
+# amount per frame (rates 17132/17136, set by the scripts at 80024358..800245C8), 2.4 times too fast at 144 fps. Scale the per-frame amount by the step
+# (f29 in CSoldierObject::UpdateAnimation, f31 in CAnimatedPlayer::UpdateAnimation; 1.0 at 60 fps).
+800ADCF0 { extern int mohf_uncap_active(void); if (mohf_uncap_active()) ctx->fpr[1] = (double)(float)(ctx->fpr[1] * ctx->fpr[29]); }
+800ADD2C { extern int mohf_uncap_active(void); if (mohf_uncap_active()) ctx->fpr[1] = (double)(float)(ctx->fpr[1] * ctx->fpr[29]); }
+8010A1F4 { extern int mohf_uncap_active(void); if (mohf_uncap_active()) ctx->fpr[1] = (double)(float)(ctx->fpr[1] * ctx->fpr[31]); }
+8010A230 { extern int mohf_uncap_active(void); if (mohf_uncap_active()) ctx->fpr[1] = (double)(float)(ctx->fpr[1] * ctx->fpr[31]); }
+# Every animation state a character starts: host_anim_begin picks the blend length (crouch/stand); MOHF_ANIMSTLOG=1 also logs it (AnimStStartState: r6 state, r7 the CAnimated, f1 blend time)
+800676D8 { extern int host_animst_on(void); extern void host_anim_begin(unsigned int, unsigned int); extern void host_animst_log(unsigned int, unsigned int, double, const unsigned int *); host_anim_begin(ctx->gpr[7], ctx->gpr[6]); if (host_animst_on()) { unsigned int lr_[6], f_ = ctx->gpr[1]; for (int i_ = 0; i_ < 6; i_++) { f_ = mem_read32(ctx, f_); lr_[i_] = f_ ? mem_read32(ctx, f_ + 4) : 0; if (!f_) break; } host_animst_log(ctx->gpr[7], ctx->gpr[6], ctx->fpr[1], lr_); } }
+# Test only (MOHF_ANIMSLOW="factor lo hi"): play enemy animation states lo..hi at factor speed (AnimChanProcess: f0 = channel speed, r30 = channel, state id at +14)
+80061B28 { extern double host_anim_slow(unsigned int, unsigned int, unsigned int); ctx->fpr[0] = (double)(float)(ctx->fpr[0] * host_anim_slow(mem_read16(ctx, ctx->gpr[30] + 14u), ctx->gpr[28], ctx->gpr[30])); }
+# Test only (MOHF_ANIMSUB="from to"): play state "to" whenever the script asks for "from" (CAnimated::SetAnimationState, r4 = state)
+800613DC { extern unsigned int host_anim_sub(unsigned int); ctx->gpr[4] = host_anim_sub(ctx->gpr[4]); }
+# Uncapped: AnimWgtProcess steps state weights once per whole unit of dt, but its loop (i < dt) also runs once for a
+# fraction, so at 144 fps every 10-step blend between animation states took 10 frames (0.07 s) instead of 10 ticks.
+# Step by the whole ticks crossed this frame instead (MOHF_WGTFIX=1; OFF by default: it broke the player's weapon animation and shooting).
+80068EEC { extern int mohf_uncap_active(void); extern unsigned int mohf_uncap_ticks(void); extern int host_wgt_fix(void); if (mohf_uncap_active() && host_wgt_fix() && ctx->fpr[1] > 0.0 && ctx->fpr[1] < 1.0) ctx->fpr[1] = (double)mohf_uncap_ticks(); }
+# Slower crouch / stand (MOHF_CROUCHBLEND seconds, default 0 = original; WIP: the pose still snaps): enemies have no stand-up or kneel-down
+# animation; the game blends between a kneeling state and a standing one over 10 ticks (AnimStStartState: fade out the
+# old state, fade in the new one). host_anim_begin (800676D8) decided the length for this start.
+8006783C { extern int host_anim_blend(void); ctx->gpr[4] = (unsigned int)host_anim_blend(); }
+80067A98 { extern int host_anim_blend(void); ctx->gpr[4] = (unsigned int)host_anim_blend(); }
+# The kneel being stood up from (or the standing move being crouched from) ends while it still fades out: hold its last
+# frame instead of dropping it (r31 = AnimSeqGrow's "finished", r28 = the CAnimated, r30 = the channel).
+80061BAC { extern int host_anim_keep(unsigned int, unsigned int); if ((ctx->gpr[31] & 0xFF) == 1 && host_anim_keep(ctx->gpr[28], mem_read16(ctx, ctx->gpr[30] + 14u))) ctx->gpr[31] = 0; }
+# Slower crouch / stand, defined transitions (r25 = AnimStInfo, r21 = target state, r4 = fade frames)
+80068B14 { extern unsigned int host_tran_blend(unsigned int, unsigned int, unsigned int); ctx->gpr[4] = host_tran_blend(ctx->gpr[25], ctx->gpr[21], ctx->gpr[4]); }
+80068B34 { extern unsigned int host_tran_blend(unsigned int, unsigned int, unsigned int); ctx->gpr[4] = host_tran_blend(ctx->gpr[25], ctx->gpr[21], ctx->gpr[4]); }
+80068BFC { extern unsigned int host_tran_blend(unsigned int, unsigned int, unsigned int); ctx->gpr[4] = host_tran_blend(ctx->gpr[25], ctx->gpr[21], ctx->gpr[4]); }
+80068C20 { extern unsigned int host_tran_blend(unsigned int, unsigned int, unsigned int); ctx->gpr[4] = host_tran_blend(ctx->gpr[25], ctx->gpr[21], ctx->gpr[4]); }
+80068C40 { extern unsigned int host_tran_blend(unsigned int, unsigned int, unsigned int); ctx->gpr[4] = host_tran_blend(ctx->gpr[25], ctx->gpr[21], ctx->gpr[4]); }
+80068CC8 { extern unsigned int host_tran_blend(unsigned int, unsigned int, unsigned int); ctx->gpr[4] = host_tran_blend(ctx->gpr[25], ctx->gpr[21], ctx->gpr[4]); }
+# Hats floating / heads poking through caps at a distance (vanilla, also in Dolphin): CAnimMorph::Draw only re-blends the
+# facial morphs (DMMorphBlendDisplayLists) while the head is big on screen, so a far head keeps a mesh that doesn't match
+# its cap. Always blend (MOHF_HATFIX=0 = original behaviour). Split screen: a second blend of a head in the same frame
+# with the same weights is skipped (host_morph_blend, MOHF_MORPHCACHE=0 = blend every time).
+80065534 { extern int host_morph_blend(unsigned int, double, double); ctx->fpr[1] = host_morph_blend(ctx->gpr[30], ctx->fpr[1], ctx->fpr[0]) ? 1e30 : -1e30; }
+# Debugging (MOHF_WLOG=<CAnimated hex>): the motion weight list each frame (CAnimated::UpdateAnimation after AnimMotCreateWeightList)
+80061368 { extern void host_wlist_log(unsigned int, unsigned int); host_wlist_log(ctx->gpr[31], ctx->gpr[3]); }
+# Slower crouch / stand (visual only): smooth the pose CAnimSkinned::UpdateSkeletonMatrices hands to the skeleton
+# traverse while a soldier switches between kneeling and standing, then put the game's pose back once the mesh is drawn.
+80066A50 { extern void host_pose_pre(unsigned int, unsigned int, unsigned int); host_pose_pre(ctx->gpr[28], ctx->gpr[3], ctx->gpr[4]); }
+8009526C { extern void host_pose_post(void); host_pose_post(); }
+# Split-screen multiplayer: mouse aim steers only the keyboard/mouse player's soldier (host_mouse_gate, main.c;
+# the gate is read by kit mohf_mouse.c). CPlayerObject::BeginUpdate(this) runs for every player each tick.
+800A27F8 { extern volatile int mohf_mouse_gate; extern int host_mouse_gate(unsigned int); mohf_mouse_gate = host_mouse_gate(ctx->gpr[3]); }
+# Split-screen perf: CParticleSystem::RenderSystem's per-particle loop (8007E154..8007E7B8, the particles, mostly smoke: ~17% of the game
+# thread in a 2-4 player match) runs as one function with the guest registers in C locals (region_native.py), the same
+# statements so the same bytes. MOHF_RAINNATIVE=0: the chunk's own code.
+8007E7BC { extern void host_region_check_end(CPUState*); host_region_check_end(ctx); }
+8007E7B4 { extern int host_region_on(void); extern int host_region_check(CPUState*, int (*)(CPUState*, u8* const, const u32, int*)); int m_ = host_region_on(); if (m_ == 2 && host_region_check(ctx, region_8007E154)) {} else if (m_) { int r_ = region_8007E154(ctx, mram_, mrsz_, &fp_ok); if (r_ > 0) return; if (r_ == 0) goto label_8007E7BC; } }
+# native.log's "enemy fire" lines: how often the behaviour scripts run (8003B894 is after the kit's 60-a-second gate there)
+8003B894 { extern void host_script_tick(void); host_script_tick(); }
+# Online, the pause menu: only on the PC of the player who paused
+80019424 { extern void host_net_pause(unsigned int); host_net_pause(ctx->gpr[29] + 1964u); }
+8001BA84 { extern void host_net_pause_done(void); host_net_pause_done(); }
+# Debugging (MOHF_FIRELOG=1): every shot a soldier asks for (CSoldierObject::FireWeapon) and every bullet (CWeapon::FireBullet)
+800AA720 { extern void host_fire_log(CPUState*, int); host_fire_log(ctx, 0); }
+800D5058 { extern void host_fire_log(CPUState*, int); host_fire_log(ctx, 1); }
+# Multiplayer fire rate: CWeaponFactory::LoadWeaponParameters has read the weapon table (r28 = the factory): host_mp_weapons (main.c).
+800D6A34 { extern void host_mp_weapons(CPUState*, unsigned int); host_mp_weapons(ctx, ctx->gpr[28]); }
+# Online matches (host/netplay.inc): each player's view over the whole screen (r22 = the player, r29+1120 = g_viewport), the
+# renderer told whose it is; after the loop everyone's again, and no frag count box for a fourth quarter (r3 = players: not 3).
+800192BC { extern void host_net_view(unsigned int, unsigned int); host_net_view(ctx->gpr[22], ctx->gpr[29] + 1120u); }
+8001932C { extern void host_net_view(unsigned int, unsigned int); extern int host_net_full(void); host_net_view(~0u, 0); if (host_net_full()) ctx->gpr[3] = 4u; }
+80079E7C { extern void host_net_persp(double *, double *); host_net_persp(&ctx->fpr[1], &ctx->fpr[2]); }
+# ... a match of two has cameras for half-height views (Gameloop_Loop: players == 2): online they are whole ones
+8007A944 { extern int host_net_full(void); if (host_net_full()) ctx->gpr[0] = 1u; }
+# ... and no coloured edge (DrawViewportEdge) around a view: each PC shows its own (lines between several: menu.c draw_net_note)
+800BEC5C { extern int host_net_full(void); if (host_net_full()) goto label_800BEC60; }
+800BEC9C { extern int host_net_full(void); if (host_net_full()) goto label_800BECA0; }
+# ... and the sizes of the one-player screen where the HUD and the aim ask for the number of views (g_NumPlayers against 2)
+800A55E0 { extern int host_net_full(void); if (host_net_full()) ctx->gpr[0] = 1u; }
+800A58E4 { extern int host_net_full(void); if (host_net_full()) ctx->gpr[0] = 1u; }
+800A5EB8 { extern int host_net_full(void); if (host_net_full()) ctx->gpr[0] = 1u; }
+800A82BC { extern int host_net_full(void); if (host_net_full()) ctx->gpr[0] = 1u; }
+800A841C { extern int host_net_full(void); if (host_net_full()) ctx->gpr[0] = 1u; }
+800B9B60 { extern int host_net_full(void); if (host_net_full()) ctx->gpr[0] = 1u; }
+800BB594 { extern int host_net_full(void); if (host_net_full()) ctx->gpr[0] = 1u; }
+800BBC4C { extern int host_net_full(void); if (host_net_full()) ctx->gpr[0] = 1u; }
+800BBF6C { extern int host_net_full(void); if (host_net_full()) ctx->gpr[0] = 1u; }
+800BCF28 { extern int host_net_full(void); if (host_net_full()) ctx->gpr[0] = 1u; }
+800BDB20 { extern int host_net_full(void); if (host_net_full()) ctx->gpr[0] = 1u; }
+800BE280 { extern int host_net_full(void); if (host_net_full()) ctx->gpr[5] = 1u; }

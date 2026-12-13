@@ -1,182 +1,203 @@
-# Medal of Honor: Frontline (Recompiled)
+# Medal of Honor: Frontline, native PC version
 
-A native Windows build of **Medal of Honor: Frontline** (GameCube, USA), made from your own disc.
+**Medal of Honor: Frontline** (GameCube, USA, 2002) as a native Windows program, built on your PC from your own disc.
 
-> **What's new in v0.2.5.** v0.2.5 is out, thanks to a player report:
->
-> - No more pop-in in widescreen. Objects near the left and right edges used to cull in and out, because
->   Dolphin's widescreen hack widened the picture without the game knowing. The game now widens its own camera,
->   so it draws the sides properly. Untick Widescreen in the settings window for the original 4:3 picture.
-> - Setup is much faster: the game builds in about 8 minutes instead of about 21 on a 15 W laptop CPU (Intel
->   i7-1355U). Speed in game is unchanged.
-> - Everything from v0.2.4 is still there: much faster missions, fast start-up, real fullscreen and normal
->   sound pitch.
->
-> The first start after updating rebuilds the game from your disc once (about 8 to 20 minutes, progress
-> shown); settings and saves are kept. If anything still pops in, or it runs poorly for you, please say what
-> CPU and GPU you have.
+The game's own program is statically recompiled: its PowerPC code is translated to C and compiled for x86-64. Around it
+is a runtime written for this project, which takes the place of the GameCube: graphics in OpenGL, sound, input, saves
+and online play. No emulator is involved. The aim of this version ("Vanilla") is the original game, as close to how it
+was made as possible, that runs very well and feels at home on a PC.
 
-The game's program is statically recompiled to C with [DolRecomp](https://github.com/ExpansionPak/DolRecomp)
-and compiled on your PC into a native module. That module runs on
-[ModernGekko](https://github.com/ExpansionPak/ModernGekko), a runtime built on Dolphin's hardware emulation
-(graphics, sound, input, disc access). This kit ships no game code or data. Setup reads everything from
-your disc.
+No game files are in this repository or its releases. You need your own copy of the game.
+
+- [What you need](#what-you-need) · [Installing](#installing) · [Playing](#playing) · [Online](#online)
+- [What is different from the original game](#what-is-different-from-the-original-game)
+- [What is different from the repository this was forked from](#what-is-different-from-the-repository-this-was-forked-from)
+- [Known issues](#known-issues) · [How it works](#how-it-works) · [Building](#building-from-the-repository) · [Credits and license](#credits-and-license)
+
+## Status
+
+Beta (`native/version.txt`). The menus, missions, saves, split screen and online play work. Two things haven't been
+confirmed yet: a full playthrough of the campaign on this version, and an online match between two separate PCs.
 
 ## What you need
 
-- Windows 10 or 11, 64-bit.
-- **Medal of Honor: Frontline, USA release (GMFE69)**. Either:
-  - a disc image as **.iso**, **.gcm** or **.ciso**, or
-  - a disc extracted with Dolphin (right-click the game > Properties > Filesystem > Extract Entire Disc).
-    Setup then asks for the `files\Moh2RelGC.elf` inside it.
+- Windows 10 or 11, 64-bit, and a graphics card with OpenGL 3.3.
+- **Medal of Honor: Frontline for GameCube, USA (GMFE69)**, as an `.iso`, `.gcm` or `.ciso` image, or extracted with
+  Dolphin. Convert `.rvz`, `.gcz` and `.nkit` to ISO in Dolphin first. Other regions are refused, because the recompiled
+  program and all the fixes are for this exact version.
+- About 4 GB of free space, and an internet connection for the first setup (it downloads a portable compiler and Python,
+  pinned to exact versions and checked by SHA-256).
 
-  Other formats (.rvz, .gcz, .nkit) must be converted to ISO first: in Dolphin, right-click the
-  game > Convert File > Format: ISO. Other regions and revisions are refused, because the recompiled
-  program and its tuning are for this exact file.
-- About 3 GB of free space (2 GB if you point it at an extracted disc) and an internet connection the
-  first time. Setup downloads a portable clang (llvm-mingw) and Python, both pinned and checksum-verified.
+## Installing
+
+1. Unpack the release zip into a folder of its own.
+2. Start `HonorLauncher.exe`. It opens on **Set up**.
+3. Choose your disc and press **START SETUP**. A fast PC needs a few minutes, a slow laptop up to an hour.
+4. Press **DEPLOY** on the Play page.
+
+`Setup.cmd` does the same without the launcher. The game goes to `%LOCALAPPDATA%\MOHF-Native` unless you choose another
+folder.
+
+**Updating:** unpack the new release and run **Set up** again. It rebuilds only what changed. Saves, settings and HQ
+music are kept.
+
+**Sharing:** share the release zip, never your game folder. The built `mohf_native.exe` contains the game's program, and
+`game\` is your disc.
 
 ## Playing
 
-Run `MOHFrontline.exe`. The first run asks where to install the game files (about 3 GB; the default is
-`%LOCALAPPDATA%\MOHFrontline-Recomp`), then opens a setup window that asks for your disc and builds the
-game. **This takes 20 to 60 minutes** depending on your CPU (about 20 minutes on a plugged-in laptop with an
-Intel i7-1355U), and the window shows progress and time estimates. Your disc is only read once. Updates to
-this kit only rebuild the game when the build itself changed.
+Keyboard and mouse, Xbox, PlayStation, Nintendo and other controllers are found by themselves and can be changed while
+playing. The button prompts follow the device in use.
 
-After that, a settings window opens before each start:
-
-- **Resolution:** the game's own 640 x 528 (fastest), or 2x / 3x / 4x for a sharp picture on a 1080p, 1440p
-  or 4K screen. The window itself always fills your screen; this sets how detailed the 3D picture is.
-- **Graphics:** Direct3D 11 (recommended), Vulkan or OpenGL.
-- **Fullscreen** (borderless, the whole screen), **Widescreen** and **Show speed in the title bar**.
-- **Accurate audio:** Dolphin's DSP LLE, on by default. The faster HLE drops sound effects in this game. Untick it for a few percent more speed.
-- **Mouse sensitivity:** how fast the mouse turns the view (1 to 10, default 5).
-- **Reset controls:** puts the default controls below back.
-- **Change disc**, **Rebuild** and **Open folder**.
-
-Tick "Don't show this window" to start straight into the game; hold **Shift** while starting it to get the
-window back. `MOHFrontline.exe --setup` and `--rebuild` still work too.
-
-Your settings and saves stay in the folder you chose, so updating the app keeps them. To keep everything in
-the app folder instead, put an empty `portable.txt` next to `MOHFrontline.exe`.
-
-### Controls
-
-An Xbox-style (XInput) controller and keyboard and mouse both work out of the box. The game is set to its
-**MOH Sharpshooter** layout (choose it when a new game asks):
-
-| Action (GameCube) | Controller | Keyboard and mouse |
+| Action | Keyboard and mouse | Xbox controller |
 |---|---|---|
-| Move (stick) | Left stick | W A S D (or the arrow keys) |
-| Look (C-stick) | Right stick | Mouse |
-| Fire (R) / Aim (L) | Right / left trigger | Left / right mouse button |
-| Action (A) | A | E (Enter in menus) |
-| Melee (B) | X | F (Backspace goes back in menus) |
-| Crouch (X) / Jump (Y) | B / Y | C or Left Ctrl / Space |
-| Reload (Z) | Right bumper | R |
-| Weapons (D-pad left/right) | D-pad | Mouse wheel, or Z / X |
-| D-pad up / down | D-pad | 1 / 2 |
-| Pause (Start) | Start | Esc |
+| Move / look | W A S D / mouse | Left / right stick |
+| Fire / aim | Left / right mouse button | Right / left trigger |
+| Action, melee | E, F | A, X |
+| Crouch, jump, reload | C, Space, R | B, Y, right bumper |
+| Change weapon (D-pad left / right) | Z / X | D-pad |
+| Walk | Left Shift | Left stick, gently |
+| Pause | Esc | Menu |
 
-While the game window is in front, the mouse pointer is hidden and kept inside it. Press **Alt** (opens the
-window's menu), **Alt+Tab** or minimize the game to get the pointer back.
-
-Mouse look turns the view smoothly while the mouse moves and stops when it stops. Change **Mouse
-sensitivity** in the settings window if it is too slow or too fast. The game itself has a top turning speed,
-so very fast flicks turn no faster than the right stick pushed all the way.
+These are the defaults; everything can be remapped.
 
 | Key | Does |
 |---|---|
-| F5 (or F1) | Quick save (a new save each time, in `user\StateSaves`) |
-| F9 | Quick load: loads the newest save. **File > Load State** lists them all |
-| Tab (hold) | Fast-forward |
-| F11 or Alt+Enter | Fullscreen on/off |
+| F1 | PC settings: picture, frame rate, sound, controls |
+| F5 / F7 | Save / load a save state; F6 picks the slot. Off in online matches |
+| Alt+Enter | Fullscreen on or off |
 
-Quick saves are emulator snapshots, separate from the game's own saves on the memory card.
+The game's own saves are in `user\GC\USA\Card A` in the game folder, in the same format Dolphin uses.
 
-If you changed the controls in v0.1.0, press **Reset controls** in the settings window to get this layout.
-The mapping is Dolphin's, in `user\Config\GCPadNew.ini` in the game folder. The launcher updates only the
-four mouse-look lines, and only while they still use the mouse, so your own remapping is kept.
+**HQ music:** if you own the soundtrack, the **HQ music** page of the launcher matches your files to the game's music and
+plays them in its place. It needs Python 3 and ffmpeg. See [tools/music](tools/music/README.md).
 
-### Widescreen
+**Logs** are off. To report a problem, turn on **Write log files** on the launcher's Log page (or put `Logs=1` under
+`[Launcher]` in `launcher.ini`), play until it happens, and send `native.log`. If the game has to stop because of an
+error, it says why and leaves a short `mohf_error.txt`.
 
-Widescreen is the game's own: the recompiled game widens its camera's horizontal view (Hor+) and Dolphin shows the
-picture at 16:9. Because the game itself knows the view is wider, it also draws everything at the sides. Until
-v0.2.4 the kit used Dolphin's widescreen hack instead, which widened the picture without the game knowing, so the
-game kept culling objects outside its old 4:3 view and they popped in and out at the edges. The fix lives in
-`kit\inject.txt`. Menus and the HUD still come out stretched sideways. Untick **Widescreen** in the settings
-window for the original 4:3 picture.
+## Online
 
-## Performance
+Choose Multiplayer, then **Online**. One player hosts and gives the others the code; up to four players can join, with
+more than one on the same PC if you like.
 
-How fast it runs depends on your CPU's single-core speed. On a 15 W laptop CPU (Intel i7-1355U), plugged in,
-menus run at full speed and the opening mission at about **70 to 85%**. On battery it is much slower. Faster
-desktop CPUs do better. The kit raises the game's priority and turns off Windows power throttling
-for it. Direct3D 11 at the native resolution is the fastest setting.
+- The host's UDP port **7777** must be reachable: forward it in the router, or use a VPN such as Tailscale or ZeroTier.
+  There is no lobby server yet.
+- Everyone needs the **same release** and the same disc. The game checks this when you join and says which versions don't
+  match. Everybody compiles their own copy, so the check compares what the game was built from, not the exe files.
+- All PCs run the same match in step and exchange only inputs, so a slow connection makes everyone wait.
 
-Shaders are compiled in the background (Dolphin's ubershaders draw in the meantime), so an effect that appears
-for the first time doesn't freeze the game, and shaders the game has used before are built while it loads. When the game runs below full speed, the sound keeps its pitch instead of
-dropping. The game's frame rate is the GameCube game's own (it can't be raised).
+## What is different from the original game
 
-The game's movies use the VP6 codec, which Dolphin draws with vertical stripes unless "Manual Texture
-Sampling" is on. The kit turns it on for this game (`user\GameSettings\GMFE69.ini`).
+**Picture**
+- Runs at 60, 120, 144, 240 or unlimited frames a second in missions (30 is there too). Menus keep the console's pacing.
+- Up to 6 times the original resolution, and real widescreen: the view is wider, not stretched, and the HUD, compass and
+  scopes keep their shape. 4:3 is still available.
+- Optional field of view. Things are drawn farther away: draw distance is 200% by default, and 100% is the original.
+- A fix for hats that vanished from distant soldiers.
 
-Two choices trade exactness for speed:
+**Controls**
+- Mouse aim, full remapping, and controllers that can be swapped while playing.
+- Menus work with the mouse, and prompts show the keys or buttons you are using.
+- The mouse wheel zooms scoped weapons. An optional crosshair is off by default.
 
-- **Fast floating point:** float math runs as plain host math, the same trade Dolphin's JIT makes. It doesn't
-  keep the GameCube's FPSCR status flags or its 25-bit multiply rounding. This made gameplay about 20% faster
-  and no difference has been seen.
-- **Profile-guided optimization:** the shipped profile (`kit\profile`) was recorded in the first mission. It
-  makes the compiled game about 20% faster.
+**Around the game**
+- A PC settings screen (F1), save states, and Exit to Desktop on the main menu.
+- The game saves by itself after a mission, so the end-of-mission list (save, replay, War Room) is skipped. It comes back
+  when auto-save is off or a save fails.
+- The controller layout screen is skipped, and so are the intro movies unless you turn them on.
+- Cleaner sound mixing at 48 kHz, and the optional HQ music.
 
-Other speed work, none of which changes what the game does:
+**The game itself.** Enemy fire rates and damage are the original's. These are the only changes:
 
-- **Fewer ways into each block of code:** DolRecomp writes the game as large C functions with a `switch`
-  that lets execution start at any instruction. The kit now keeps only real entry points (branch and call
-  targets, return addresses, and code addresses found in the game's data), so the compiler can keep values
-  in registers across instructions. Any other address still works: it runs one instruction in Dolphin's
-  interpreter and carries on. About 5 points faster in the first mission (v0.2.4).
-- **Audio DSP on the game's CPU thread:** Dolphin put the DSP on its own thread by itself on CPUs with more
-  than 4 cores, and with Accurate audio the game then waited on and woke that thread thousands of times a
-  second. Running it inline measured **93% vs 73%** in the first mission (v0.2.4). The setting is
-  `[DSP] DSPThread` in `user\Config\Dolphin.ini`, which the runtime now honours.
-- **No mod lookups without mods**, a leaner path for the game's graphics commands, and a runtime built with
-  whole-program optimization.
+| Change | Why | Turn it off |
+|---|---|---|
+| Enemies change between standing, crouching and prone over half a second | They snapped from one to the other. Only the picture changes | `MOHF_CROUCHTIME=0` |
+| Gerritt waits for you in Operation Rapunzel | He ran ahead and was gone when you came back | `kit/patch_data.py --revert` |
+| Six guns fire in multiplayer at their single-player rates | Multiplayer had its own rates for them | `MOHF_MPFIRE=0` |
+
+Names starting with `MOHF_` are environment variables.
+
+**Multiplayer**
+- Split screen for two to four players with any mix of controllers, keyboard and mouse.
+- Online play, which the GameCube game never had.
+
+## What is different from the repository this was forked from
+
+This is a fork of [goodshepherd23/MOHFrontline-Recomp](https://github.com/goodshepherd23/MOHFrontline-Recomp), taken at
+**v0.2.5**. That project did the groundwork: recompiling this game from the player's disc, the tuned build, the Hor+
+widescreen camera and the setup that this one's grew from.
+
+| | Forked version (v0.2.5) | This version |
+|---|---|---|
+| What runs the game | ModernGekko, a runtime built on Dolphin's hardware emulation, with the game as a DLL | One native program, `mohf_native.exe`, with its own host (`native/host`) |
+| Graphics | Dolphin's Direct3D 11, Vulkan or OpenGL | Own GameCube-to-OpenGL renderer (`native/gx`) |
+| Sound | Dolphin's DSP emulation | The game's sound mixing done directly on the PC |
+| Frame rate | The console's own | Up to 240 or unlimited in missions |
+| Widescreen | Wider camera; HUD and menus stretched | Also corrects the HUD, compass, scopes, gun and menus |
+| Mouse | Moves the emulated right stick, with its top turning speed | Turns the view directly |
+| Controllers | Xbox, mapped in Dolphin's files | Xbox, PlayStation, Nintendo and others, remapped in the game |
+| Multiplayer | Not covered | Split screen on any devices, and online |
+| Launcher | A settings window | Honor Launcher: setup, settings, HQ music, saves |
+| Also new here | | F1 settings, auto-save, device-aware prompts, mouse menus, HQ music, the gameplay fixes above |
+
+**Kept from it:** the DolRecomp recompiler and its patches, `kit/inject.txt` (extended here), the disc tools and the
+pinned downloads.
+
+**Newer upstream work:** v0.2.6 to v0.3.1 came out after the fork. Only the Gerritt fix was taken from them, because the
+rest is mostly for the Dolphin-based runtime. Upstream's cheats and its support for Proton (Linux) are not here.
+
+The forked version's own files (`launcher/`, `kit/setup.ps1`, `kit/build_module.py`, `tools/package.ps1`, `tzshim/`) are
+still in the repository, but releases of this version don't use them.
 
 ## Known issues
 
-- **Speed:** see above. It is the main open issue.
-- **Sound:** with Dolphin's faster DSP HLE this game drops sound effects (a player report, and Dolphin's wiki).
-  The kit uses DSP LLE by default (**Accurate audio** in the settings window), which costs a few percent of speed.
-- Menus and the HUD are stretched in widescreen.
+- **No rumble yet.**
+- Above 60 fps, some animation blends run too fast. Enemy stances are fixed; others are not.
+- Online hasn't been tried between two separate PCs, and has no lobby server or automatic port forwarding.
+- PlayStation and Nintendo controller layouts haven't been checked with real controllers.
+- Display scaling and laptops with two graphics chips have no special support. If the game is slow on such a laptop, set
+  `mohf_native.exe` to High performance in Windows' graphics settings.
+- Two rare GameCube graphics features, indirect textures and z-textures, aren't drawn. No scene seen so far uses them.
+- Windows only, and the USA disc only.
 
 ## How it works
 
-1. Setup unpacks a CISO to a temporary ISO if needed, extracts the disc, then checks the disc ID (GMFE69) and the SHA-256 of `files\Moh2RelGC.elf`, the real game program.
-   The disc's `main.dol` is only a boot stub.
-2. `kit\elf2dol.py` converts that ELF into the DOL the recompiler reads.
-3. `runtime\dolrecomp.exe` translates the DOL into about 90 MB of C.
-4. `kit\build_module.py` compiles that C with clang (ThinLTO, `-O3`, the PGO profile) into
-   `module\gGMFE69_recomp.dll`.
-5. `MOHFrontline.exe` starts `runtime\moderngekko-run.exe`, which loads the module and runs the game.
+1. `native/setup_native.ps1` checks the disc, extracts it and applies the data fix (`kit/patch_data.py`).
+2. `kit/elf2dol.py` turns the game's real program, `Moh2RelGC.elf`, into the form the recompiler reads.
+3. DolRecomp translates it to C, with this project's hooks from `kit/inject.txt`.
+4. `native/apply_inject.py` adds the native host's hooks (`native/inject_native.txt`) and speeds up the C.
+5. `native/build_native.py` compiles everything with clang into `mohf_native.exe`.
 
-`runtime\msvcp140_atomic_wait.dll` is a small wrapper (source in `tzshim\`). Some newer Windows time
-zones (for example Alberta's) are unknown to the system's ICU data, and Microsoft's C++ library then aborts
-the runtime at start. The wrapper supplies a zone name instead.
+| Folder | Holds |
+|---|---|
+| `native/host` | Clock, disc, saves, sound, input, settings screen, online play |
+| `native/gx` | Renderer |
+| `kit/module-src/mod` | Mouse aim, frame rate, HQ music and settings hooks |
+| `honor-launcher` | The launcher |
+| `tools` | Release packaging, HQ music importer |
 
-## Source and license
+More detail: [native/README.md](native/README.md), and the history in
+[native/CHANGELOG-native.md](native/CHANGELOG-native.md).
 
-GPL-3.0 (see `LICENSE`), like ModernGekko and DolRecomp. The runtime binaries in `runtime\` are built from:
+## Building from the repository
 
-| Project | Commit | Local changes |
-|---|---|---|
-| [ExpansionPak/ModernGekko](https://github.com/ExpansionPak/ModernGekko) | `edd460a` | `patches/ModernGekko-edd460a.patch`: D3D11 backend option, speed in the title bar, PGO run fix, no mod-hook hash lookups when no mods are loaded, cached game-file hashes (start-up in seconds instead of minutes after the first run), no mod host-call hooks when no mods are loaded, a shader compilation mode set in GFX.ini is kept |
-| [ExpansionPak/RecompCore](https://github.com/ExpansionPak/RecompCore) (Dolphin fork, `vendor/dolphin`) | `10f7ac4` | `patches/RecompCore-10f7ac4.patch`: `ppc_native_region_available` stub, command FIFO fields on separate cache lines (less CPU/GPU thread contention), a leaner gather-pipe write path for the game's graphics commands, game window: mouse kept in the window (LockCursor), F5/F9 quick save/load, Tab fast-forward, Esc no longer quits, real borderless fullscreen at start without the sunken window edge, `[DSP] DSPThread` honoured instead of chosen from the core count |
-| [ExpansionPak/DolRecomp](https://github.com/ExpansionPak/DolRecomp) (`vendor/dolphin/DolRecomp`) | `1bec355` | `patches/DolRecomp-1bec355.patch`: direct cross-chunk calls enabled, fast floating point, env defaults, sparse chunk entries (`DOLRECOMP_C_SPARSE_ENTRIES=1`), C injections at guest addresses (`DOLRECOMP_C_INJECT`, used for widescreen) |
+- **The game**, in a folder that has been set up: `native\build-native.cmd "<game folder>"`.
+- **A release zip:** `tools\package_native.ps1` (its first lines explain the arguments). `dolrecomp.exe` isn't in the
+  repository; take it from a release.
 
-These were built with Visual Studio 2026 (MSVC 14.51), Release with whole-program optimization
-(`-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON -DENABLE_LTO=ON`, plus `/wd5049`). The MSVC runtime DLLs are Microsoft's redistributables.
+## Credits and license
 
-Made with the help of an AI coding assistant. This is a fan project, not affiliated with or endorsed
-by Electronic Arts or Nintendo. You need your own copy of the game.
+GPL-3.0, see [LICENSE](LICENSE).
+
+- [goodshepherd23/MOHFrontline-Recomp](https://github.com/goodshepherd23/MOHFrontline-Recomp): the project this is a fork of.
+- [ExpansionPak/DolRecomp](https://github.com/ExpansionPak/DolRecomp) (commit `1bec355`, with
+  `patches/DolRecomp-1bec355.patch`): the recompiler, included in releases as `runtime\dolrecomp.exe`.
+- [ExpansionPak/ModernGekko](https://github.com/ExpansionPak/ModernGekko) and
+  [RecompCore](https://github.com/ExpansionPak/RecompCore), a Dolphin fork: the CPU support code and module interface in
+  `kit/module-src`, and the runtime of the forked version.
+- [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) and Python, downloaded by the setup.
+- The launcher uses [stb](https://github.com/nothings/stb) and the fonts Inter and JetBrains Mono (SIL Open Font License).
+
+Made with the help of an AI coding assistant. This is a fan project, not affiliated with or endorsed by Electronic Arts
+or Nintendo.

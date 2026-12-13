@@ -15,7 +15,12 @@
 //   MOHF_MOUSE_INVERT_X=1   flip left/right
 //   MOHF_MOUSE_INVERT_Y=1   flip up/down
 // The launcher sets all of these from its settings window.
-// A one-line status is written to mohf_mouse.log in the working folder when direct mode starts.
+// With MOHF_LOG=1, a one-line status is written to mohf_mouse.log in the working folder when direct mode starts.
+
+/* Online play (native runtime): the view turns by what the soldier's own player sent, the same on every PC. The runtime
+ * fills these in before each soldier's update (mohf_mouse_gate); radians, whole wheel notches, zoom-aim speed. */
+volatile int mohf_net_mouse; volatile float mohf_net_yaw, mohf_net_pitch, mohf_net_zoom = 0.5f, mohf_net_notches;
+double (*mohf_tan)(double);      /* online: a tangent that gives the same bits on every PC */
 
 #ifdef _WIN32
 #ifndef _WIN32_WINNT
@@ -46,7 +51,8 @@ static float g_pitch_sign = 1.0f;   /* mouse up (negative dy) -> look up (checke
 
 static void mohf_log(const char *msg, long code)
 {
-    if (g_log_lines++ > 200) return;
+    const char *e = getenv("MOHF_LOG");              /* only with logs on (MOHF_LOG=1) */
+    if (!e || e[0] != '1' || g_log_lines++ > 200) return;
     FILE *f = fopen("mohf_mouse.log", "a");
     if (f) { fprintf(f, "%s (0x%lx)\n", msg, code); fclose(f); }
 }
@@ -144,8 +150,18 @@ static void mohf_init(void)
  * notch zooms about 20% in or out. Scrolling outside scope view is dropped. */
 static float g_wheel_rem;
 
+static float wheel_step(float f, float *notches)
+{
+    while (*notches >= 1.0f)  { f *= 0.8f;  *notches -= 1.0f; }
+    while (*notches <= -1.0f) { f *= 1.25f; *notches += 1.0f; }
+    if (f < 5.0f) f = 5.0f;
+    if (f > 35.0f) f = 35.0f;
+    return f;
+}
+
 float mohf_scope_wheel(float fov)
 {
+    if (mohf_net_mouse) { float n = mohf_net_notches; mohf_net_notches = 0.0f; return n != 0.0f && fov > 0.5f ? wheel_step(fov, &n) : fov; }
     if (g_direct < 0) mohf_init();
     LONG w = InterlockedExchange(&g_wheel, 0);
     static ULONGLONG last_call;
@@ -154,12 +170,8 @@ float mohf_scope_wheel(float fov)
     last_call = now_ms;
     if (!g_wheel_on || w == 0 || !(fov > 0.5f)) return fov;
     float notches = g_wheel_rem + (float)w / 120.0f * g_wheel_sign;   /* positive = zoom in */
-    float f = fov;
-    while (notches >= 1.0f)  { f *= 0.8f;  notches -= 1.0f; }
-    while (notches <= -1.0f) { f *= 1.25f; notches += 1.0f; }
+    float f = wheel_step(fov, &notches);
     g_wheel_rem = notches;
-    if (f < 5.0f) f = 5.0f;
-    if (f > 35.0f) f = 35.0f;
     if (f != fov) mohf_log("scope: wheel zoom, field of view x100", (long)(f * 100.0f));
     return f;
 }
@@ -180,7 +192,7 @@ float mohf_fov_scale(float fov)
 {
     if (!(fov > 0.5f && fov < 170.0f)) return 1.0f;
     const float k = 3.14159265f / 360.0f;
-    float s = tanf(fov * k) / tanf(35.0f * k);
+    float s = mohf_tan ? (float)mohf_tan(fov * k) / (float)mohf_tan(35.0f * k) : tanf(fov * k) / tanf(35.0f * k);
     if (s < 0.02f) s = 0.02f;
     if (s > 1.5f) s = 1.5f;
     return s;
@@ -191,17 +203,23 @@ float mohf_get_sens(void) { if (g_direct < 0) mohf_init(); return g_rad_per_coun
 void mohf_set_sens(float deg) { g_rad_per_count = deg * 3.14159265f / 180.0f; }
 float mohf_get_zoom(void) { if (g_direct < 0) mohf_init(); return g_zoom; }
 void mohf_set_zoom(float z) { g_zoom = z; }
+int mohf_mouse_setting(void) { if (g_direct < 0) mohf_init(); return g_direct; }
 int mohf_get_invert_x(void) { if (g_direct < 0) mohf_init(); return g_yaw_sign > 0.0f; }
 int mohf_get_invert_y(void) { if (g_direct < 0) mohf_init(); return g_pitch_sign < 0.0f; }
 void mohf_set_invert(int x, int y) { g_yaw_sign = x ? 1.0f : -1.0f; g_pitch_sign = y ? -1.0f : 1.0f; }
 int mohf_get_wheel(void) { if (g_direct < 0) mohf_init(); return g_wheel_on; }
 void mohf_set_wheel(int on) { g_wheel_on = on; }
 
+/* Split-screen multiplayer (native runtime): 0 while the game updates a soldier the mouse doesn't steer (set at
+ * CPlayerObject::BeginUpdate from native/inject_native.txt); that soldier keeps its controller's own aiming. */
+volatile int mohf_mouse_gate = 1;
+
 /* 1 when direct mouse look is on. Cheap: called every frame from the injected hook. */
 int mohf_mouse_direct(void)
 {
+    if (mohf_net_mouse) return mohf_mouse_gate != 0;
     if (g_direct < 0) mohf_init();
-    return g_direct;
+    return mohf_mouse_gate ? g_direct : 0;
 }
 
 /* Takes the mouse movement collected since the last call and returns it as yaw and pitch changes in
@@ -222,18 +240,34 @@ static void mohf_take_frame(float scale, float *yaw, float *pitch)
     *pitch = (float)dy * g_rad_per_count * g_pitch_sign * scale;
 }
 
+/* Online: this PC's mouse since the last call, for sending: radians at the player's own speed and direction, the wheel
+ * in quarter notches, the zoom-aim speed. */
+void mohf_mouse_poll(float *yaw, float *pitch, int *wheel, float *zoom)
+{
+    static LONG rem;
+    if (g_direct < 0) mohf_init();
+    mohf_take_frame(1.0f, yaw, pitch);
+    rem += InterlockedExchange(&g_wheel, 0);
+    LONG q = rem / 30; rem -= q * 30;
+    *wheel = g_wheel_on ? (int)(q * g_wheel_sign) : 0;
+    *zoom = g_zoom;
+}
+
 /* Free aim. The pitch hook runs first each frame: it takes the movement and returns the pitch change;
  * the yaw change is kept for mohf_mouse_yaw(). */
 float mohf_mouse_pitch(void)
 {
     float pitch = 0.0f;
     if (mohf_mouse_direct() != 1) return 0.0f;
+    if (mohf_net_mouse) return mohf_net_pitch;
     mohf_take_frame(1.0f, &g_yaw_cache, &pitch);
     return pitch;
 }
 
 float mohf_mouse_yaw(void)
 {
+    if (!mohf_mouse_gate) return 0.0f;
+    if (mohf_net_mouse) return mohf_net_yaw;
     float y = g_yaw_cache;
     g_yaw_cache = 0.0f;
     return y;
@@ -244,18 +278,22 @@ float mohf_mouse_zoom_yaw(void)
 {
     float yaw = 0.0f;
     if (mohf_mouse_direct() != 1) return 0.0f;
+    if (mohf_net_mouse) return mohf_net_yaw * mohf_net_zoom;
     mohf_take_frame(g_zoom, &yaw, &g_pitch_cache);
     return yaw;
 }
 
 float mohf_mouse_zoom_pitch(void)
 {
+    if (!mohf_mouse_gate) return 0.0f;
+    if (mohf_net_mouse) return mohf_net_pitch * mohf_net_zoom;
     float p = g_pitch_cache;
     g_pitch_cache = 0.0f;
     return p;
 }
 
 #else  /* not Windows: direct mouse look unavailable */
+volatile int mohf_mouse_gate = 1;
 int mohf_mouse_direct(void) { return 0; }
 float mohf_scope_wheel(float fov) { return fov; }
 void mohf_scope_debug(unsigned int cls) { (void)cls; }

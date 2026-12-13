@@ -67,7 +67,7 @@ static void decode_tex(const u8 *s, int fmt, int w, int h, const u8 *pal, int tf
 #undef IN
 }
 
-typedef struct { u32 addr; int fmt, w, h; u64 hash; u32 tlut; u64 frame_checked; GLuint tex; int efb; u32 params; int icon, icon_ver; } TexEnt;
+typedef struct { u32 addr; int fmt, w, h, levels; u64 hash; u32 tlut; u64 frame_checked; GLuint tex; int efb; u64 params; int icon, icon_ver; } TexEnt;
 static TexEnt tcache[4096]; static int n_tcache;
 static u64 cur_frame;
 static u8 *tex_scratch; static size_t tex_scratch_n;
@@ -126,13 +126,23 @@ static TexEnt *tex_resolve(int i, int *flip)
     *flip = 0;
     TexEnt *e = tex_find(addr & 0x01FFFFFFu);
     if (e && e->efb) { *flip = 1; return e; }
-    int n = tex_bytes(fmt, w, h);
+    /* mipmaps: the smaller levels follow the top one in RAM. Used when the min filter is a mip filter, up to the max LOD
+       (TX_SETMODE1, in 1/16) and never past 1x1 (as the hardware and Dolphin do) */
+    u32 m0 = bp[0x80 + g + k], m1 = bp[0x84 + g + k];
+    int levels = 1;
+    if (((m0 >> 5) & 3) && mip_on) {
+        int mx = w > h ? w : h, lg = 1; while ((1 << lg) <= mx) lg++;          /* floor(log2) + 1 */
+        levels = (int)(((m1 >> 8) & 0xFF) + 15) / 16 + 1; if (levels > lg) levels = lg; if (levels > 11) levels = 11;
+    }
+    int n0 = tex_bytes(fmt, w, h), n = 0;
+    for (int l = 0; l < levels; l++) { int lw = w >> l, lh = h >> l; n += tex_bytes(fmt, lw ? lw : 1, lh ? lh : 1); }
     const u8 *src = ramp(addr, (u32)n);
+    if (!src && levels > 1) { levels = 1; n = n0; src = ramp(addr, (u32)n); }
     if (!src) return NULL;
     u32 tlutaddr = (tl & 0x3FF) << 9; int tfmt = (tl >> 10) & 3;
     const u8 *pal = tmem_tlut + (tlutaddr < sizeof tmem_tlut - 0x8000 ? tlutaddr : 0);
-    if (!e || e->frame_checked != cur_frame || e->fmt != fmt || e->w != w || e->h != h) {
-        u64 hsh = hash_bytes(src, (size_t)n) ^ ((u64)fmt << 56) ^ ((u64)w << 40) ^ ((u64)h << 24);
+    if (!e || e->frame_checked != cur_frame || e->fmt != fmt || e->w != w || e->h != h || e->levels != levels) {
+        u64 hsh = hash_bytes(src, (size_t)n) ^ ((u64)fmt << 56) ^ ((u64)w << 40) ^ ((u64)h << 24) ^ ((u64)levels << 60);
         if (fmt >= 8 && fmt <= 10) hsh ^= hash_bytes(pal, fmt == 8 ? 32 : fmt == 9 ? 512 : 0x2000) * 31 + tfmt;
         if (!e || e->hash != hsh) {
             if (e && tex_in_batch(e)) flush_batch();      /* draws already queued in this batch show the old picture */
@@ -146,9 +156,15 @@ static TexEnt *tex_resolve(int i, int *flip)
             glBindTexture(GL_TEXTURE_2D, e->tex);
             glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, tex_scratch);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-            e->hash = hsh; e->fmt = fmt; e->w = w; e->h = h; e->efb = 0; e->params = 0; st_textures++;
+            { const u8 *ls = src + n0;                    /* the smaller levels */
+              for (int l = 1; l < levels; l++) { int lw = w >> l, lh = h >> l; if (!lw) lw = 1; if (!lh) lh = 1;
+                  decode_tex(ls, fmt, lw, lh, pal, tfmt, tex_scratch);
+                  glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA8, lw, lh, 0, GL_RGBA, GL_UNSIGNED_BYTE, tex_scratch);
+                  ls += tex_bytes(fmt, lw, lh); } }
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels - 1);
+            e->hash = hsh; e->fmt = fmt; e->w = w; e->h = h; e->levels = levels; e->efb = 0; e->params = 0; st_textures++;
             e->icon = prompts_match(src, n, fmt, w, h); e->icon_ver = 0;     /* a GameCube button picture (prompts.c) */
+            if (!e->icon && fmt == 14 && w == 640 && h == 448) { decode_tex(src, fmt, w, h, pal, tfmt, tex_scratch); e->icon = prompts_page_match(tex_scratch, w, h); }   /* or a journal page */
         }
         e->frame_checked = cur_frame;
     }
@@ -156,6 +172,14 @@ static TexEnt *tex_resolve(int i, int *flip)
         int v = prompts_version();
         if (e->icon_ver != v) {
             if (tex_in_batch(e)) flush_batch();
+            if (e->icon == PK_PAGE) {                  /* a journal page: its own picture, with the buttons in use drawn over its A / B */
+                size_t need = (size_t)w * h * 4; if (need > tex_scratch_n) { tex_scratch_n = need; tex_scratch = realloc(tex_scratch, need); }
+                decode_tex(src, fmt, w, h, pal, tfmt, tex_scratch); if (v) prompts_page_patch(tex_scratch, w, h);
+                glBindTexture(GL_TEXTURE_2D, e->tex); glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, tex_scratch);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+                e->params = 0; e->icon_ver = v; return e;
+            }
             int pw, ph; const u8 *px = v ? prompts_rgba(e->icon, &pw, &ph) : NULL;
             glBindTexture(GL_TEXTURE_2D, e->tex); glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
             if (px) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, pw, ph, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
@@ -167,14 +191,31 @@ static TexEnt *tex_resolve(int i, int *flip)
     }
     return e;
 }
-/* sampler state (wrap, filter) of the bound texture, kept on the texture object: set only when it changes */
-static void tex_params(TexEnt *e, u32 m0)
+/* sampler state of the bound texture, kept on the texture object and set only when it changes: wrap, filters with
+ * mipmaps (TX_SETMODE0 min filter 0 near, 1 near/mip near, 2 near/mip linear, 4 linear, 5 linear/mip near, 6 trilinear),
+ * LOD bias (mode0 bits 9-16, signed, 1/32), min and max LOD (TX_SETMODE1, 1/16) and the anisotropy MOHF_ANISO asks for */
+static int aniso_lvl = -1;
+static void tex_params(TexEnt *e, u32 m0, u32 m1)
 {
     static const GLint wrap[4] = { GL_CLAMP_TO_EDGE, GL_REPEAT, GL_MIRRORED_REPEAT, GL_REPEAT };
-    u32 pk = (m0 & 0xFF) | 0x80000000u; if (e->params == pk) return; e->params = pk;
+    static const GLint minf[8] = { GL_NEAREST, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST_MIPMAP_LINEAR, GL_NEAREST_MIPMAP_LINEAR,
+                                   GL_LINEAR, GL_LINEAR_MIPMAP_NEAREST, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR_MIPMAP_LINEAR };
+    u64 pk = ((u64)(m0 & 0x1FFFF) | (u64)(m1 & 0xFFFF) << 17) | 1ull << 63; if (e->params == pk) return; e->params = pk;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap[m0 & 3]); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap[(m0 >> 2) & 3]);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, (m0 & 0x10) ? GL_LINEAR : GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, ((m0 >> 5) & 7) >= 4 ? GL_LINEAR : GL_NEAREST);
+    int mf = (m0 >> 5) & 7; if (!mip_on) mf &= 4;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, minf[mf]);
+    if (mf & 3) {
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, (float)(s8)((m0 >> 9) & 0xFF) / 32.f);
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_LOD, (float)(m1 & 0xFF) / 16.f);
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_LOD, (float)((m1 >> 8) & 0xFF) / 16.f);
+    }
+    if (aniso_lvl < 0) {
+        const char *ev = getenv("MOHF_ANISO"); int a = ev ? atoi(ev) : 0; float mx = 0.f;
+        if (a > 1) { glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &mx); if (a > (int)mx) a = (int)mx; }
+        aniso_lvl = a > 1 ? a : 0;
+    }
+    if (aniso_lvl && (mf & 4)) glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, (float)aniso_lvl);
 }
 static void textures_bind(void)
 {
@@ -185,7 +226,7 @@ static void textures_bind(void)
         tex_flipped[i] = flip;
         if (!e) { glBindTexture(GL_TEXTURE_2D, 0); continue; }
         glBindTexture(GL_TEXTURE_2D, e->tex);
-        tex_params(e, bp[0x80 + (i < 4 ? 0 : 0x20) + (i & 3)]);
+        tex_params(e, bp[0x80 + (i < 4 ? 0 : 0x20) + (i & 3)], bp[0x84 + (i < 4 ? 0 : 0x20) + (i & 3)]);
     }
     glActiveTexture(GL_TEXTURE0);
 }

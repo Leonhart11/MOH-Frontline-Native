@@ -35,10 +35,19 @@ void *(*plat_init(int w, int h, int headless))(const char *)
 }
 int plat_pump(void) { return 1; }
 void plat_pad(uint32_t *hi, uint32_t *lo) { *hi = 0x00808080u; *lo = 0x80800000u; }
+int plat_pad_extra(void) { return 0; }
+int plat_kbm_port(void) { return 0; }
+void plat_pad_port(int port, uint32_t *hi, uint32_t *lo) { (void)port; *hi = 0x00808080u; *lo = 0x80800000u; }
 void plat_present(void) {}
 void plat_window_size(int *w, int *h) { *w = 64; *h = 64; }
 double plat_time(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
-void plat_sleep(double s) { struct timespec t = { (time_t)s, (long)((s - (time_t)s) * 1e9) }; nanosleep(&t, NULL); }
+volatile int plat_vsync_want; void plat_vsync_apply(void) {} int plat_refresh_hz(void) { return 60; }
+void plat_sleep(double s)     /* sleep, then wait out the last half millisecond exactly */
+{
+    double end = plat_time() + s; s -= 0.0005;
+    if (s > 0) { struct timespec t = { (time_t)s, (long)((s - (time_t)s) * 1e9) }; nanosleep(&t, NULL); }
+    while (plat_time() < end) {}
+}
 /* audio: written to out.wav when MOHF_WAV=1 (for checking the mixer) */
 #include <stdlib.h>
 void plat_audio_f(const float *lr, int frames)

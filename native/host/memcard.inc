@@ -149,6 +149,7 @@ static int mc_autosave_target(char *name, size_t n)
 static void mc_export(void)
 {
     mc_dirty = 0;
+    if (g_netsim) return;                            /* a repeatable run never changes the player's saves */
     if (getenv("MOHF_CARDDUMP")) { FILE *f = fopen(getenv("MOHF_CARDDUMP"), "wb"); if (f) { fwrite(mc, 1, MC_SIZE, f); fclose(f); } }
     int d = mc_cur(1, 0x1FFA, 0, 0x1FFC), b = mc_cur(3, 4, 4, 0);
     if (d < 0 || b < 0) return;                        /* mid-update or unformatted: next time */

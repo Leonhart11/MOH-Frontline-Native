@@ -77,6 +77,15 @@ typedef float GLfloat; typedef char GLchar; typedef ptrdiff_t GLsizeiptr, GLintp
 #define GL_PACK_ALIGNMENT 0x0D05
 #define GL_UNPACK_ALIGNMENT 0x0CF5
 #define GL_TEXTURE_MAX_LEVEL 0x813D
+#define GL_TEXTURE_MIN_LOD 0x813A
+#define GL_TEXTURE_MAX_LOD 0x813B
+#define GL_TEXTURE_LOD_BIAS 0x8501
+#define GL_TEXTURE_MAX_ANISOTROPY 0x84FE
+#define GL_MAX_TEXTURE_MAX_ANISOTROPY 0x84FF
+#define GL_NEAREST_MIPMAP_NEAREST 0x2700
+#define GL_LINEAR_MIPMAP_NEAREST 0x2701
+#define GL_NEAREST_MIPMAP_LINEAR 0x2702
+#define GL_GEOMETRY_SHADER 0x8DD9
 #define GL_UNIFORM_BUFFER 0x8A11
 #define GL_DYNAMIC_DRAW 0x88E8
 #define GL_INT 0x1404
@@ -96,7 +105,8 @@ typedef float GLfloat; typedef char GLchar; typedef ptrdiff_t GLsizeiptr, GLintp
     X(void, glReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *)) X(void, glPixelStorei, (GLenum, GLint)) \
     X(void, glGenTextures, (GLsizei, GLuint *)) X(void, glDeleteTextures, (GLsizei, const GLuint *)) X(void, glBindTexture, (GLenum, GLuint)) \
     X(void, glTexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *)) \
-    X(void, glTexParameteri, (GLenum, GLenum, GLint)) X(void, glActiveTexture, (GLenum)) \
+    X(void, glTexParameteri, (GLenum, GLenum, GLint)) X(void, glTexParameterf, (GLenum, GLenum, GLfloat)) X(void, glActiveTexture, (GLenum)) \
+    X(void, glGetFloatv, (GLenum, GLfloat *)) \
     X(void, glCopyTexSubImage2D, (GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei)) \
     X(void, glGenFramebuffers, (GLsizei, GLuint *)) X(void, glBindFramebuffer, (GLenum, GLuint)) \
     X(void, glFramebufferTexture2D, (GLenum, GLenum, GLenum, GLuint, GLint)) X(GLenum, glCheckFramebufferStatus, (GLenum)) \

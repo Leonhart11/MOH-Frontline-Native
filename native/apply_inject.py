@@ -3,7 +3,7 @@
 usage: apply_inject.py <pristine chunks dir> <output chunks dir> <inject file>   (prints changed chunks)"""
 import sys, os, glob, shutil
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import optimize_chunks
+import optimize_chunks, region_native
 src, dst, inj = sys.argv[1:4]
 lines = [l.rstrip('\n') for l in open(inj) if l[:1] in '0123456789ABCDEFabcdef']
 by_addr = {}
@@ -18,6 +18,7 @@ for f in sorted(glob.glob(os.path.join(src, '*.c'))):
         if k >= 0:
             s = s[:k] + ''.join('    /* native inject */ %s\n' % c for c in by_addr[a]) + s[k:]; want.discard(a); hit = True
     s = optimize_chunks.chunk(s)
+    s = region_native.chunk(name, s)
     out = os.path.join(dst, name)
     old = open(out).read() if os.path.exists(out) else None
     if old != s:

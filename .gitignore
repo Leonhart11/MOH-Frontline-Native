@@ -1,2 +1,7 @@
 dist/
 __pycache__/
+HQMusic/
+native/_dbg/
+hqmusic/
+*.work/
+*.pcm

@@ -33,7 +33,7 @@ enum { OP_WRAP = 1, OP_VIEWPORT, OP_SCISSOR, OP_ENABLE, OP_DISABLE, OP_CLEARCOLO
        OP_TEXIMAGE, OP_TEXPARAM, OP_ACTIVETEX, OP_COPYTEXSUB, OP_GENFB, OP_BINDFB, OP_FBTEX, OP_BLITFB, OP_GENBUF, OP_BINDBUF, OP_BUFDATA,
        OP_GENVAO, OP_BINDVAO, OP_ENABLEATTR, OP_ATTRPTR, OP_ATTRIPTR, OP_DRAWARRAYS, OP_DRAWELEMSBV, OP_CREATESHADER, OP_SHADERSRC, OP_COMPILE,
        OP_CREATEPROG, OP_ATTACH, OP_LINK, OP_USEPROG, OP_UNIF1I, OP_UNIF4FV, OP_UNIF4IV, OP_BINDATTRLOC, OP_BINDFRAGLOC, OP_UBBINDING,
-       OP_MAPWRITE, OP_BINDBUFRANGE, OP_BINDBUFBASE, OP_BUFSUB, OP_SYNC, OP_PRESENT, OP_ATTRI4UI };
+       OP_MAPWRITE, OP_BINDBUFRANGE, OP_BINDBUFBASE, OP_BUFSUB, OP_SYNC, OP_PRESENT, OP_ATTRI4UI, OP_TEXPARAMF, OP_PROGSETUP };
 
 typedef struct { uint32_t op, size; } Hdr;
 #define QSZ ((size_t)128 << 20)
@@ -96,6 +96,7 @@ STUB1(glCullFace, OP_CULLFACE, GLenum) STUB1(glFrontFace, OP_FRONTFACE, GLenum) 
 STUB2(glPixelStorei, OP_PIXELSTORE, GLenum, GLint)
 STUB2(glBindTexture, OP_BINDTEX, GLenum, GLuint)
 STUB3(glTexParameteri, OP_TEXPARAM, GLenum, GLenum, GLint) STUB1(glActiveTexture, OP_ACTIVETEX, GLenum)
+static void GLAPIENTRY s_glTexParameterf(GLenum t, GLenum n, GLfloat v) { CMD(C4i); c->a[0] = (int)t; c->a[1] = (int)n; memcpy(&c->a[2], &v, 4); publish((uint8_t *)c, OP_TEXPARAMF, sizeof *c); }
 STUB2(glBindFramebuffer, OP_BINDFB, GLenum, GLuint)
 STUB2(glBindBuffer, OP_BINDBUF, GLenum, GLuint) STUB1(glBindVertexArray, OP_BINDVAO, GLuint)
 STUB1(glEnableVertexAttribArray, OP_ENABLEATTR, GLuint)
@@ -161,7 +162,7 @@ static void *GLAPIENTRY s_glMapBufferRange(GLenum t, GLintptr o, GLsizeiptr n, G
 static GLboolean GLAPIENTRY s_glUnmapBuffer(GLenum t) { (void)t; if (map_cmd) publish((uint8_t *)map_cmd, OP_MAPWRITE, sizeof(CBig) + map_cmd->n); map_cmd = NULL; return 1; }
 
 /* calls that need an answer: run on the render thread while this one waits */
-enum { SY_GETSHADERIV, SY_SHADERLOG, SY_GETPROGIV, SY_PROGLOG, SY_UNIFLOC, SY_UBINDEX, SY_FBSTATUS, SY_GETERROR, SY_FINISH, SY_GETINTV, SY_READPIXELS };
+enum { SY_GETSHADERIV, SY_SHADERLOG, SY_GETPROGIV, SY_PROGLOG, SY_UNIFLOC, SY_UBINDEX, SY_FBSTATUS, SY_GETERROR, SY_FINISH, SY_GETINTV, SY_READPIXELS, SY_GETFLOATV };
 typedef struct { Hdr h; int k; int a[8]; const void *p0; void *out; int ret; } CSync;
 static int sync_call(int k, const int *a, int na, const void *p0, void *out)
 {
@@ -180,6 +181,7 @@ static GLenum GLAPIENTRY s_glCheckFramebufferStatus(GLenum t) { int a[1] = { (in
 static GLenum GLAPIENTRY s_glGetError(void) { return (GLenum)sync_call(SY_GETERROR, NULL, 0, NULL, NULL); }
 static void GLAPIENTRY s_glFinish(void) { sync_call(SY_FINISH, NULL, 0, NULL, NULL); }
 static void GLAPIENTRY s_glGetIntegerv(GLenum p, GLint *o) { int a[1] = { (int)p }; sync_call(SY_GETINTV, a, 1, NULL, o); }
+static void GLAPIENTRY s_glGetFloatv(GLenum p, GLfloat *o) { int a[1] = { (int)p }; sync_call(SY_GETFLOATV, a, 1, NULL, o); }
 static void GLAPIENTRY s_glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum t, void *o)
 { int a[6] = { x, y, w, h, (int)f, (int)t }; sync_call(SY_READPIXELS, a, 6, NULL, o); }
 
@@ -206,6 +208,92 @@ static void gpu_frame(void)
                 (gpu_s - gpu_l) * 1000 / dt, gpu_frames ? (gpu_s - gpu_l) * 1000 / gpu_frames : 0, (busy_s - swap_s - busy_l) * 1000 / dt, (swap_s - swap_l) * 1000 / dt);
         gpu_l = gpu_s; busy_l = busy_s - swap_s; swap_l = swap_s; gpu_frames = 0; gpu_t0 = t;
     }
+}
+/* ---- a new shader program's setup, on the render thread ----
+   Checking a program's compile and link status, binding its samplers and uniform blocks and looking up its uniform
+   locations each need an answer from the driver; asked from the GX thread, every one of those (about 25 a program)
+   waited for the render thread to finish everything queued before it. glq_prog_setup() queues it all as one command
+   instead, and the uniforms are named by a tag (GLQ_LOC(i)) that the render thread turns into the program's own location
+   when the uniform is set. */
+typedef struct { GLuint v; GLint loc[8]; } ProgLocs;
+static ProgLocs ptab[2048]; static int ptab_n;
+static const ProgLocs *cur_pl; static GLuint cur_real_prog;
+static const ProgLocs *ptab_find(GLuint v)
+{
+    for (int i = ptab_n - 1; i >= 0; i--) if (ptab[i].v == v) return &ptab[i];
+    return NULL;
+}
+static GLint loc_of(GLint l) { if ((l & 0x7FFFFF00) == 0x40000000) return cur_pl ? cur_pl->loc[l & 7] : -1; return l; }
+static void prog_setup(GLuint v, int slotted, const char *names)
+{
+    GLuint pr = V(v); GLint ok = 0;
+    r_glGetProgramiv(pr, 0x8B82 /* GL_LINK_STATUS */, &ok);
+    if (!ok) { char log[2048]; log[0] = 0; r_glGetProgramInfoLog(pr, sizeof log, NULL, log); fprintf(stderr, "GX link error: %s\n", log); }
+    r_glUseProgram(pr);
+    if (slotted) for (int i = 0; i < 16; i++) { char n[8]; snprintf(n, sizeof n, "u[%d]", i); r_glUniform1i(r_glGetUniformLocation(pr, n), i); }
+    else for (int i = 0; i < 8; i++) { char n[4] = { 's', (char)('0' + i), 0 }; r_glUniform1i(r_glGetUniformLocation(pr, n), i); }
+    static const char *blk[3] = { "XFMem", "XFReg", "Pal" };
+    for (int i = 0; i < 3; i++) { GLuint bi = r_glGetUniformBlockIndex(pr, blk[i]); if (bi != 0xFFFFFFFFu) r_glUniformBlockBinding(pr, bi, (GLuint)i); }
+    ProgLocs *pl = ptab_n < 2048 ? &ptab[ptab_n++] : &ptab[2047];
+    pl->v = v; for (int i = 0; i < 8; i++) pl->loc[i] = -1;
+    for (int i = 0; i < 8 && *names; i++) { pl->loc[i] = r_glGetUniformLocation(pr, names); names += strlen(names) + 1; }
+    r_glUseProgram(cur_real_prog);
+}
+/* ---- GL 4.4 streaming buffers ----
+   The renderer streams vertices, indices and matrices through big ring buffers (gx_render.c flush_batch): a write
+   (glMapBufferRange unsynchronised, copy, unmap) at increasing offsets, and new storage (orphaning) when a ring wraps.
+   Where the driver has glBufferStorage (GL 4.4 / ARB_buffer_storage), those rings are instead mapped once, persistently,
+   and a write is a plain copy: no map and unmap calls (three per batch, a large part of the render thread's driver time,
+   more so with AMD and Intel drivers). The ring is cut into 8 parts; a fence after the last use of each part is waited
+   for before the part is written again a full ring later (in practice it is long done). MOHF_GL4=0: the GL 3.3 way. */
+typedef void (GLAPIENTRY *PFN_BufferStorage)(GLenum, GLsizeiptr, const void *, GLbitfield);
+typedef void *GLsync_;
+typedef GLsync_ (GLAPIENTRY *PFN_FenceSync)(GLenum, GLbitfield);
+typedef GLenum (GLAPIENTRY *PFN_ClientWaitSync)(GLsync_, GLbitfield, uint64_t);
+typedef void (GLAPIENTRY *PFN_DeleteSync)(GLsync_);
+static PFN_BufferStorage r_BufferStorage; static PFN_FenceSync r_FenceSync; static PFN_ClientWaitSync r_ClientWaitSync; static PFN_DeleteSync r_DeleteSync;
+static int gl4_on;
+#define PSEGS 8
+typedef struct { GLuint buf; uint8_t *ptr; size_t size, seg; int cur, unf[PSEGS]; GLsync_ fence[PSEGS]; } PBuf;
+static PBuf pbufs[8]; static int n_pbufs;
+static GLenum binding_of(GLenum t) { return t == 0x8892 ? 0x8894 : t == 0x8893 ? 0x8895 : t == 0x8A11 ? 0x8A28 : 0; }  /* ARRAY, ELEMENT, UNIFORM */
+static PBuf *pbuf_bound(GLenum t)
+{
+    GLenum bq = binding_of(t); if (!bq || !n_pbufs) return NULL;
+    GLint b = 0; r_glGetIntegerv(bq, &b);
+    for (int i = 0; i < n_pbufs; i++) if (pbufs[i].buf == (GLuint)b) return &pbufs[i];
+    return NULL;
+}
+/* glBufferData(NULL) on a big streaming ring: persistent storage the first time; afterwards (a wrap) nothing to do */
+static int pbuf_data(GLenum t, size_t n, GLenum usage)
+{
+    /* (only the three big rings, 8 MB and up: the overlay's 1 MB buffer gets data through glBufferData, which persistent storage can't take) */
+    if (!gl4_on || usage != 0x88E0 /* GL_STREAM_DRAW */ || n < (4u << 20) || !binding_of(t)) return 0;
+    if (pbuf_bound(t)) return 1;
+    if (n_pbufs == 8) return 0;
+    GLint b = 0; r_glGetIntegerv(binding_of(t), &b); if (!b) return 0;
+    const GLbitfield fl = 0x0002 | 0x0040 | 0x0080;           /* MAP_WRITE | MAP_PERSISTENT | MAP_COHERENT */
+    r_BufferStorage(t, (GLsizeiptr)n, NULL, fl);
+    void *m = r_glMapBufferRange(t, 0, (GLsizeiptr)n, fl);
+    if (!m) { fprintf(stderr, "GL 4.4 buffers: mapping failed; the GL 3.3 way from now on\n"); gl4_on = 0; r_glBufferData(t, (GLsizeiptr)n, NULL, usage); return 1; }
+    PBuf *p = &pbufs[n_pbufs++]; memset(p, 0, sizeof *p);
+    p->buf = (GLuint)b; p->ptr = (uint8_t *)m; p->size = n; p->seg = (n + PSEGS - 1) / PSEGS; p->cur = 0;
+    return 1;
+}
+static int pbuf_write(GLenum t, size_t off, const void *src, size_t n)
+{
+    PBuf *p = pbuf_bound(t); if (!p) return 0;
+    if (off + n > p->size || !n) return 1;
+    int s0 = (int)(off / p->seg), s1 = (int)((off + n - 1) / p->seg);
+    /* the parts left behind (all of them on a wrap) get a fence after the draws that used them */
+    for (int s = 0; s < PSEGS; s++) if (p->unf[s] && (s0 < p->cur || s < s0)) { p->fence[s] = r_FenceSync(0x9117 /* GL_SYNC_GPU_COMMANDS_COMPLETE */, 0); p->unf[s] = 0; }
+    for (int s = s0; s <= s1; s++) if (!p->unf[s]) {
+        if (p->fence[s]) { r_ClientWaitSync(p->fence[s], 1 /* FLUSH */, 2000000000ull); r_DeleteSync(p->fence[s]); p->fence[s] = NULL; }
+        p->unf[s] = 1;
+    }
+    p->cur = s0;
+    memcpy(p->ptr + off, src, n);
+    return 1;
 }
 /* ---- the render thread ---- */
 static void run(const uint8_t *p)
@@ -238,15 +326,18 @@ static void run(const uint8_t *p)
     case OP_BINDTEX: r_glBindTexture((GLenum)a[0], V(a[1])); break;
     case OP_TEXIMAGE: r_glTexImage2D((GLenum)b->a[0], b->a[1], b->a[2], b->a[3], b->a[4], b->a[5], (GLenum)b->a[6], (GLenum)b->a[7], b->n ? (const void *)(b + 1) : NULL); break;
     case OP_TEXPARAM: r_glTexParameteri((GLenum)a[0], (GLenum)a[1], a[2]); break;
+    case OP_TEXPARAMF: { GLfloat v; memcpy(&v, &a[2], 4); r_glTexParameterf((GLenum)a[0], (GLenum)a[1], v); break; }
     case OP_ACTIVETEX: r_glActiveTexture((GLenum)a[0]); break;
     case OP_COPYTEXSUB: r_glCopyTexSubImage2D((GLenum)b->a[0], b->a[1], b->a[2], b->a[3], b->a[4], b->a[5], b->a[6], b->a[7]); break;
     case OP_BINDFB: r_glBindFramebuffer((GLenum)a[0], V(a[1])); break;
     case OP_FBTEX: r_glFramebufferTexture2D((GLenum)b->a[0], (GLenum)b->a[1], (GLenum)b->a[2], V(b->a[3]), b->a[4]); break;
     case OP_BLITFB: r_glBlitFramebuffer(b->a[0], b->a[1], b->a[2], b->a[3], b->a[4], b->a[5], b->a[6], b->a[7], (GLbitfield)b->a[8], (GLenum)b->a[9]); break;
     case OP_BINDBUF: r_glBindBuffer((GLenum)a[0], V(a[1])); break;
-    case OP_BUFDATA: r_glBufferData((GLenum)b->a[0], (GLsizeiptr)b->n, b->p ? (const void *)(b + 1) : NULL, (GLenum)b->a[1]); break;
+    case OP_BUFDATA: if (!b->p && pbuf_data((GLenum)b->a[0], b->n, (GLenum)b->a[1])) break;
+        r_glBufferData((GLenum)b->a[0], (GLsizeiptr)b->n, b->p ? (const void *)(b + 1) : NULL, (GLenum)b->a[1]); break;
     case OP_BUFSUB: r_glBufferSubData((GLenum)b->a[0], (GLintptr)b->a[1], (GLsizeiptr)b->n, b + 1); break;
-    case OP_MAPWRITE: { void *m = r_glMapBufferRange((GLenum)b->a[0], (GLintptr)b->a[1], (GLsizeiptr)b->n, (GLbitfield)b->a[2]);
+    case OP_MAPWRITE: { if (pbuf_write((GLenum)b->a[0], (size_t)b->a[1], b + 1, b->n)) break;
+        void *m = r_glMapBufferRange((GLenum)b->a[0], (GLintptr)b->a[1], (GLsizeiptr)b->n, (GLbitfield)b->a[2]);
         if (m) { memcpy(m, b + 1, b->n); r_glUnmapBuffer((GLenum)b->a[0]); } break; }
     case OP_BINDVAO: r_glBindVertexArray(V(a[0])); break;
     case OP_ENABLEATTR: r_glEnableVertexAttribArray((GLuint)a[0]); break;
@@ -257,14 +348,18 @@ static void run(const uint8_t *p)
     case OP_DRAWELEMSBV: r_glDrawElementsBaseVertex((GLenum)b->a[0], b->a[1], (GLenum)b->a[2], b->p, b->a[3]); break;
     case OP_CREATESHADER: vmap[a[1]] = r_glCreateShader((GLenum)a[0]); break;
     case OP_SHADERSRC: { const GLchar *s = (const GLchar *)(b + 1); r_glShaderSource(V(b->a[0]), 1, &s, NULL); break; }
-    case OP_COMPILE: r_glCompileShader(V(a[0])); break;
+    case OP_COMPILE: { GLuint sh = V(a[0]); r_glCompileShader(sh);
+        GLint ok = 1; r_glGetShaderiv(sh, 0x8B81 /* GL_COMPILE_STATUS */, &ok);
+        if (!ok) { char log[2048]; log[0] = 0; r_glGetShaderInfoLog(sh, sizeof log, NULL, log); fprintf(stderr, "GX shader error:\n%s\n", log); }
+        break; }
+    case OP_PROGSETUP: prog_setup((GLuint)b->a[0], b->a[1], (const char *)(b + 1)); break;
     case OP_CREATEPROG: vmap[a[0]] = r_glCreateProgram(); break;
     case OP_ATTACH: r_glAttachShader(V(a[0]), V(a[1])); break;
     case OP_LINK: r_glLinkProgram(V(a[0])); break;
-    case OP_USEPROG: r_glUseProgram(V(a[0])); break;
-    case OP_UNIF1I: r_glUniform1i(a[0], a[1]); break;
-    case OP_UNIF4FV: r_glUniform4fv(b->a[0], b->a[1], (const GLfloat *)(b + 1)); break;
-    case OP_UNIF4IV: r_glUniform4iv(b->a[0], b->a[1], (const GLint *)(b + 1)); break;
+    case OP_USEPROG: cur_real_prog = V(a[0]); r_glUseProgram(cur_real_prog); cur_pl = ptab_find((GLuint)a[0]); break;
+    case OP_UNIF1I: r_glUniform1i(loc_of(a[0]), a[1]); break;
+    case OP_UNIF4FV: r_glUniform4fv(loc_of(b->a[0]), b->a[1], (const GLfloat *)(b + 1)); break;
+    case OP_UNIF4IV: r_glUniform4iv(loc_of(b->a[0]), b->a[1], (const GLint *)(b + 1)); break;
     case OP_BINDATTRLOC: r_glBindAttribLocation(V(b->a[0]), (GLuint)b->a[1], (const GLchar *)(b + 1)); break;
     case OP_BINDFRAGLOC: r_glBindFragDataLocation(V(b->a[0]), (GLuint)b->a[1], (const GLchar *)(b + 1)); break;
     case OP_UBBINDING: r_glUniformBlockBinding(V(a[0]), (GLuint)a[1], (GLuint)a[2]); break;
@@ -282,6 +377,7 @@ static void run(const uint8_t *p)
         case SY_GETERROR: s->ret = (int)r_glGetError(); break;
         case SY_FINISH: r_glFinish(); break;
         case SY_GETINTV: r_glGetIntegerv((GLenum)s->a[0], (GLint *)s->out); break;
+        case SY_GETFLOATV: r_glGetFloatv((GLenum)s->a[0], (GLfloat *)s->out); break;
         case SY_READPIXELS: r_glReadPixels(s->a[0], s->a[1], s->a[2], s->a[3], (GLenum)s->a[4], (GLenum)s->a[5], s->out); break;
         }
         break; }
@@ -291,8 +387,9 @@ static void run(const uint8_t *p)
         { double at; memcpy(&at, a, sizeof at);
           /* never hold a frame more than 50 ms: a swap time far ahead (the clock jumped) froze the picture while the game ran on */
           if (at > 0) { double now = plat_time(); if (at - now > 0.05) { static int lg; if (lg++ < 20) fprintf(stderr, "present: swap time %.3f s ahead, shown now\n", at - now); at = now; }
-                        if (at - now > 0.0025) plat_sleep(at - now - 0.0015); while (plat_time() < at) {} } }
+                        if (at > now) plat_sleep(at - now); } }   /* (plat_sleep waits out the end exactly) */
         gpu_frame();
+        { extern void plat_vsync_apply(void); plat_vsync_apply(); }
         plat_present(); atomic_fetch_add(&presents_done, 1);
         /* pacing statistics for the title line: the gaps between buffer swaps */
         double t = plat_time(); if (pr_last > 0) { double g = (t - pr_last) * 1000; pr_n++; pr_sum += g; if (g > pr_max) pr_max = g; if (g < pr_min) pr_min = g; if (g > 20) pr_late++; }
@@ -351,7 +448,7 @@ int glq_start(void)
 #define SW(name) name = s_##name;
     SW(glViewport) SW(glScissor) SW(glEnable) SW(glDisable) SW(glClearColor) SW(glClearDepth) SW(glClear) SW(glColorMask) SW(glDepthMask)
     SW(glDepthFunc) SW(glBlendFunc) SW(glBlendEquation) SW(glCullFace) SW(glFrontFace) SW(glLogicOp) SW(glReadPixels) SW(glPixelStorei)
-    SW(glGenTextures) SW(glDeleteTextures) SW(glBindTexture) SW(glTexImage2D) SW(glTexParameteri) SW(glActiveTexture) SW(glCopyTexSubImage2D)
+    SW(glGenTextures) SW(glDeleteTextures) SW(glBindTexture) SW(glTexImage2D) SW(glTexParameteri) SW(glTexParameterf) SW(glGetFloatv) SW(glActiveTexture) SW(glCopyTexSubImage2D)
     SW(glGenFramebuffers) SW(glBindFramebuffer) SW(glFramebufferTexture2D) SW(glCheckFramebufferStatus) SW(glBlitFramebuffer)
     SW(glGenBuffers) SW(glBindBuffer) SW(glBufferData) SW(glGenVertexArrays) SW(glBindVertexArray) SW(glEnableVertexAttribArray)
     SW(glVertexAttribPointer) SW(glDrawArrays) SW(glDrawElementsBaseVertex) SW(glCreateShader) SW(glShaderSource) SW(glCompileShader)
@@ -360,6 +457,25 @@ int glq_start(void)
     SW(glGetError) SW(glFinish) SW(glGetUniformBlockIndex) SW(glUniformBlockBinding) SW(glMapBufferRange) SW(glUnmapBuffer) SW(glBindBufferRange)
     SW(glBindBufferBase) SW(glBufferSubData) SW(glVertexAttribIPointer) SW(glGetIntegerv) SW(glVertexAttribI4ui)
 #undef SW
+    {   /* GL 4.4 streaming buffers, where the driver has them (see pbuf_data) */
+        extern void *(*gl_getproc)(const char *);
+        const char *e = getenv("MOHF_GL4");
+        if (gl_getproc && !(e && e[0] == '0')) {
+            r_BufferStorage = (PFN_BufferStorage)gl_getproc("glBufferStorage"); r_FenceSync = (PFN_FenceSync)gl_getproc("glFenceSync");
+            r_ClientWaitSync = (PFN_ClientWaitSync)gl_getproc("glClientWaitSync"); r_DeleteSync = (PFN_DeleteSync)gl_getproc("glDeleteSync");
+            gl4_on = r_BufferStorage && r_FenceSync && r_ClientWaitSync && r_DeleteSync;
+            if (gl4_on) {   /* only where the driver says it has it (a 3.3 context may still hand out the function) */
+                typedef const GLubyte *(GLAPIENTRY *PFN_GetStringi)(GLenum, GLuint);
+                PFN_GetStringi gs = (PFN_GetStringi)gl_getproc("glGetStringi");
+                GLint maj = 0, mnr = 0, ne = 0, has = 0; r_glGetIntegerv(0x821B, &maj); r_glGetIntegerv(0x821C, &mnr);
+                if (maj > 4 || (maj == 4 && mnr >= 4)) has = 1;
+                if (!has && gs) { r_glGetIntegerv(0x821D /* GL_NUM_EXTENSIONS */, &ne);
+                    for (GLint i = 0; i < ne && !has; i++) { const GLubyte *x = gs(0x1F03, (GLuint)i); if (x && !strcmp((const char *)x, "GL_ARB_buffer_storage")) has = 1; } }
+                gl4_on = has;
+            }
+        }
+        fprintf(stderr, "GL: streaming buffers %s\n", gl4_on ? "persistent (GL 4.4)" : "mapped per batch (GL 3.3)");
+    }
     plat_gl_release();
     atomic_store(&running, 1); active = 1;
 #ifdef _WIN32
@@ -373,7 +489,13 @@ int glq_start(void)
 void glq_present_at(double at)          /* at: when to swap (plat_time), 0 = at once */
 {
     CMD(C4i); memcpy(c->a, &at, sizeof at); publish((uint8_t *)c, OP_PRESENT, sizeof *c); presents_sent++;
-    for (int s = 0; presents_sent - atomic_load(&presents_done) > 2; s++) if (s > 64) yield_();
+    /* (with vsync this can be most of a frame: sleep rather than spin once it is clearly a wait) */
+    double t0 = 0;
+    for (int s = 0; presents_sent - atomic_load(&presents_done) > 2; s++) if (s > 64) { if (s == 65) t0 = plat_time(); else if (plat_time() - t0 > 0.002) nap_(); else yield_(); }
 }
 void glq_present(void) { glq_present_at(0); }
+/* a linked program's setup without waiting (see prog_setup): names = the uniforms, each 0-terminated, an empty one last;
+   afterwards GLQ_LOC(i) (0x40000000 + i) stands for the i-th name's location in glUniform calls */
+void glq_prog_setup(GLuint prog, int slotted, const char *names, size_t names_len)
+{ int a[2] = { (int)prog, slotted }; big(OP_PROGSETUP, a, 2, names, names_len); }
 void glq_finish(void) { wait_done(); }

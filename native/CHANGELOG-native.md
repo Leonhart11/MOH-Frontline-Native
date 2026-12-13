@@ -8,7 +8,7 @@ Medal of Honor: Frontline (GameCube) recompiled to run natively on PC, without D
 - **Build:** run `claude_build.cmd` there, which calls `native\build-native.cmd`.
 - **Test run:** `claude_run.cmd`, using `claude_env.cmd` (environment) and `claude_args.txt` (arguments, e.g. `-keys`, `-t`).
 
-Status as of 2026-12-09. The last build is from 20:47 that day. Everything under "Not built yet" is written and passes a syntax check, but has never been compiled on Windows or tested.
+Status as of 2026-12-12. Everything up to the online work of 2026-12-13 00:49 UTC is in the Windows build of 18:49 local time; the release work below was built and tested in a separate folder, not yet in the build folder. `HANDOFF.md` has the details of each session.
 
 ---
 
@@ -40,6 +40,15 @@ Status as of 2026-12-09. The last build is from 20:47 that day. Everything under
 
 ## Change log
 
+### 1.0.0-beta1: release work (2026-12-12)
+
+- **Setup for the native version** (`native/setup_native.ps1`, `tools/Setup.cmd`, the Set up page in Honor Launcher): from the player's disc to a finished game, in a folder of its own. It includes the Gerritt fix. Run again, it does only what changed and leaves saves and settings alone.
+- **Release zip** (`tools/package_native.ps1`): sources, launcher, recompiler. Never the built game.
+- **Online version check:** compares what the game was built from instead of the exe files, which differ on every PC. A mismatch names both versions. Protocol 3.
+- **No console window** beside the game, and **no log files** in normal play. `Logs=1` in launcher.ini, the launcher's Log page or `MOHF_LOG=1` turns them on. Fatal errors show a message box.
+- **Honor Launcher:** the aspect ratio setting now reaches the game (it was written to the wrong file); stopping a running import or setup also stops the programs it started.
+- **README** rewritten for the native version.
+
 ### Done earlier (before the 2026-12-09 sessions)
 
 - Native runtime brought up without Dolphin: boots, menus, missions, memory card saves (MOHF_CARD_DIR), save states (F5/F7, F6 picks the slot).
@@ -62,7 +71,7 @@ Status as of 2026-12-09. The last build is from 20:47 that day. Everything under
   - **Options:** resolution, widescreen, FOV, draw distance, crosshair, mouse settings, volume, skip intro, auto-save, save-state slot, button remapping.
   - **Opening it:** an "F1 PC SETTINGS" corner hint, the controller's View/Share/− button, and auto-pause in gameplay.
 - **Menus:**
-  - Auto-save after missions, which skips the save screens.
+  - Auto-save after missions, which skips the save screens: from the statistics screen straight to the main menu (the Save / Continue / Replay Level / Return to War Room list only appears if the save fails or the auto-save is off).
   - The GameCube controller-scheme screen is skipped: Options > Controller goes to the remap page, and the new-game scheme pick is answered automatically.
 - **HQ music:** the soundtrack replaces the game's decoded music sample for sample (hqmusic\, 115 pieces, kit mohf_music.c).
 - **Performance:**
@@ -90,13 +99,34 @@ Status as of 2026-12-09. The last build is from 20:47 that day. Everything under
   - Main menu LT opens the Mission Log; D-pad Down×3 then A selects "Several Bridges Too Far"; Down×3 then A selects "Arnhem Knights". Three A presses get through the briefing.
   - In -keys, `RT`/`LT` are the D-pad right/left.
 
-### Not built yet (written 2026-12-11): menu prompts and mouse menus
+### Written 2026-12-11, built since: fog, mipmaps, lines and points (renderer)
+
+- **Fog** (`gx_shader.inc`). BP 0xEE-0xF2 were stored but never used, so there was no fog at all and the end of the draw
+  distance showed. Now every fragment shader applies GX fog after the alpha test, as the hardware (and Dolphin) does:
+  eye-space z from the 24-bit depth (`A / (B_mag - (z >> B_shift))`, or `A * z` for orthographic), minus C, through the
+  selected curve (linear, exp, exp2, backward exp, backward exp2), blended with 8-bit weights. Range adjust
+  (BP 0xE8-0xED) is done too. The fog type, projection and range bit are in the program key (`k[47]`); the values
+  are the `ex[7]` uniform (`fog_lp_params`).
+- **Mipmaps** (`gx_tex.inc`). Only the top level was uploaded and mip min filters became plain nearest, so distant
+  textures shimmered or broke up (much worse at 2x-4x resolution). The smaller levels that follow the top one in RAM
+  are now decoded and uploaded (up to TX_SETMODE1's max LOD), with GX's min filter, LOD bias and min/max LOD.
+  `MOHF_MIPMAPS=0` restores the old path. `MOHF_ANISO=2/4/8/16` adds anisotropic filtering (off by default).
+- **Lines and points** (`gx_render.c`, `gx_shader.inc`). They were dropped (`prim >= 0xA8: return`). Now they go in
+  batches of their own and a geometry shader makes quads of them: width and size from BP 0x22 (1/6 pixel), the
+  wide/tall rule for lines, and the line/point texture offsets (point sprites). New GL calls: glTexParameterf,
+  glGetFloatv (glq.c stubs added).
+- **Log.** The first use of each effect prints `GX effect in use: ...` (fog types, range adjust, lines, points, and
+  indirect textures / z textures, which are still not drawn).
+- Checked: every shader variant (fog modes x triangles/lines/points x range x texture merging, 192 programs) compiles
+  and links on the user's NVIDIA driver (offscreen harness, no game run). Not yet run in the game.
+
+### Written 2026-12-11, built since: menu prompts and mouse menus
 
 - Menu button prompts follow the current device (keyboard keycaps, Xbox, PlayStation, Nintendo, generic) instead of GameCube icons; new host/prompts.c. `MOHF_PROMPTS=gc` restores the old icons.
 - Menu mouse: click prompts to press them, hover/click desk objects on the main menu and Options, wheel browses, right-click backs out; Esc backs out in the front end.
-- Hover not yet on Personal Records and nested option screens (see HANDOFF open issues).
+- Pass 2: mouse hover/click on list screens (Difficulty, Mission Log, Multiplayer), Audio, Personal Records and medals, Passwords keyboard, Subtitles switch; texts like "Press the A Button" name the device's button.
 
-### Not built yet (written 2026-12-09 night)
+### Written 2026-12-09 at night, built since
 
 - **Compass:**
   - Small pieces whose middle is in the outer quarter now follow the compass (the needle, radar dots and hit marks had drifted out).
@@ -190,3 +220,6 @@ Status as of 2026-12-09. The last build is from 20:47 that day. Everything under
 - 2026-12-10 (audio 2): 48 kHz output filter 64 taps, cut-off 10.6 kHz (MOHF_AUDIOLP), removing the game's own 22->32 kHz linear-interpolation images.
 - 2026-12-10 (audio 3): filter reverted to 15.4 kHz; MOHF_OUTDUMP + play_audiodump.cmd; real-clock catch-up capped at 1 cycle per game instruction (MOHF_RCRATIO), fixing repeated 5 ms sound blocks (the mission crackle).
 - 2026-12-10 (audio 4): HQ music crackle fixed: the EA-XA decoder wrote the game's own last samples over the resampler's saved (soundtrack) samples at out[-2..-1]; native injects 80168A60/80168E80 + mohf_music_pre/fixpre put them back.
+
+- 2026-12-11 (performance, not yet built on Windows): no GL round trips when a shader is made; shader warm-up from shaders.cache; disc files kept open; high-resolution timer waits; VSync option (Off / On / G-Sync-FreeSync); uncapped fall-behind caps at 60 before the original pacing; GL 4.4 persistent streaming buffers (MOHF_GL4=0 off); MOHF_LTO=1 ThinLTO build switch.
+- 2026-12-11 (frame limit): F1 Frame Limit 30/60/120/144/240/Unlimited (launcher.ini FrameLimit=), all on the uncapped mission path, so 60 no longer drops to the console's 30 in heavy scenes; launcher matches and writes NativeVSync.

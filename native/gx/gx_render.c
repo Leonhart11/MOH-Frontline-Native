@@ -17,8 +17,10 @@
 #define GL_DEF(ret, name, args) PFN_##name name;
 GL_FUNCS(GL_DEF)
 #undef GL_DEF
+void *(*gl_getproc)(const char *);       /* for optional functions (glq.c: GL 4.4 buffers) */
 int gl_load(void *(*getproc)(const char *))
 {
+    gl_getproc = getproc;
 #define GL_LOAD(ret, name, args) name = (PFN_##name)getproc(#name); if (!name) { fprintf(stderr, "GL: no %s\n", #name); return 0; }
     GL_FUNCS(GL_LOAD)
 #undef GL_LOAD
@@ -39,7 +41,7 @@ static u8 tmem_tlut[0x80000];       /* palettes loaded with BP 0x64/0x65 */
  * ~90% of them). When the TEV reads one texture map, a texture change no longer ends the batch: each draw's texture is
  * looked up as it is drawn and given one of 16 slots (texture units) of the batch, and the vertices carry the slot. */
 static int tm_on = -1;
-static struct { void *e; u32 m0; } tslot[16]; static int tslot_n; static u32 tslot_batch, tslot_cur; static int tex_dirty = 1;
+static struct { void *e; u32 m0, m1; } tslot[16]; static int tslot_n; static u32 tslot_batch, tslot_cur; static int tex_dirty = 1;
 static u32 tev_maps_c; static int tev_maps_ok;
 static u32 g_slot;                  /* the slot of the draw being decoded (pack_idx) */
 #include <time.h>
@@ -86,7 +88,24 @@ static void xf_mem_write(u32 a, u32 v)
  * and would come out stretched: those are narrowed here by 3/4 so they keep their shape. Told apart by their
  * shape: a 4:3 projection has x scale / y scale = 0.75 (the widened camera has 0.5625). */
 int gxr_widescreen;
-static u32 proj_raw[7]; static int proj_wide_on;
+/* Split-screen multiplayer (set by the host from the game: 0 outside a match, else the number of players). 2 players:
+   the screen is split into top and bottom halves; 3-4: quarters. Widescreen then works per view: the views' own
+   viewports stay where the game puts them (vp_apply), smaller viewports inside one move by that view (mp_region), and
+   the 4:3 projections of a 2-player half are recognised by that half's shape. Each player's HUD is drawn into its own
+   viewport, so hud_narrow already works in that view's units. */
+volatile int gxr_mp_players;
+/* Split screen, the button pictures: 0 off; 1 the join screen (a box per player, in the quarters of the screen); 2-4 a
+   match with that many players (the views). A picture drawn in player p's part shows p's own device (prompts_rgba_p). */
+volatile int gxr_icon_split;
+static int icon_player = -1, icon_redo;
+static void mp_region(float cx, float cy, float *mx, float *hx, float *my, float *hy)
+{
+    int n = gxr_mp_players; *mx = 0; *hx = 1; *my = 0; *hy = 1;
+    if (n < 2) return;
+    *hy = 0.5f; *my = cy >= 0 ? 0.5f : -0.5f;
+    if (n >= 3) { *hx = 0.5f; *mx = cx >= 0 ? 0.5f : -0.5f; }
+}
+static u32 proj_raw[7]; static int proj_wide_on, proj_mp_on;
 static float u2f(u32 u) { float f; memcpy(&f, &u, 4); return f; } static u32 f2u(float f) { u32 u; memcpy(&u, &f, 4); return u; }
 /* Widescreen: a small viewport to one side (the compass's turning card is drawn in perspective into its own little
  * viewport by the compass) sat where it is on 4:3 and so drifted off the compass, which the 2D HUD keeps by the edge.
@@ -95,25 +114,51 @@ static float u2f(u32 u) { float f; memcpy(&f, &u, 4); return f; } static u32 f2u
 static u32 vp_raw[6];
 static float hud_anchor(float lo, float hi, float h);
 static void flush_batch(void);
+/* Online matches: every player's view is drawn by the game at full size; this PC shows only its own players'. The game
+ * thread tags each view with a write of the unused BP register 0xD0 (netplay.inc np_view: player + 1, 0 = everyone's);
+ * the others' views are dropped here. One player here: the full screen; more: a quarter each (two side by side). */
+volatile int gxr_net_first, gxr_net_n; static int nv_skip, nv_slot = -1;
+static void nv_place(float *ox, float *oy) { int n = gxr_net_n; *ox = nv_slot & 1 ? 320.f : 0; *oy = n == 2 ? 112.f : nv_slot >> 1 ? 224.f : 0; if (n == 3 && nv_slot == 2) *ox = 160.f; }
+static void vp_apply(void); static int gl_dirty;
+static void nv_tag(u32 d)
+{
+    int p = (int)d - 1, k = p - gxr_net_first, skip = d && (k < 0 || k >= gxr_net_n), slot = d && !skip && gxr_net_n > 1 ? k : -1;
+    if (skip == nv_skip && slot == nv_slot) return;
+    flush_batch(); nv_skip = skip; nv_slot = slot; vp_apply(); xf_reg_dirty = 1; gl_dirty = 1;
+}
 static void vp_apply(void)
 {
     u32 nv[6]; memcpy(nv, vp_raw, sizeof nv);
     float wd = u2f(vp_raw[0]), ht = u2f(vp_raw[1]), xo = u2f(vp_raw[3]) - 342;
-    if (gxr_widescreen && wd > 0 && wd < 240) {
+    { static int lg = -1; if (lg < 0) lg = getenv("MOHF_VPLOG") != NULL;     /* MOHF_VPLOG=1: each new viewport (debugging) */
+      if (lg) { static u32 seen[64][6]; static int ns; int k; for (k = 0; k < ns; k++) if (!memcmp(seen[k], vp_raw, 24)) break;
+                if (k == ns && ns < 64) { memcpy(seen[ns++], vp_raw, 24); fprintf(stderr, "vp: w %.1f h %.1f z %.1f x %.1f y %.1f zf %.1f mp %d\n", wd, ht, u2f(vp_raw[2]), u2f(vp_raw[3]), u2f(vp_raw[4]), u2f(vp_raw[5]), gxr_mp_players); } } }
+    if (gxr_widescreen && gxr_mp_players >= 2) {          /* split screen: a viewport smaller than its player's view, by that view */
+        float c = xo / 320.f - 1.f, hw = wd / 320.f, cy = 1.f - (u2f(vp_raw[4]) - 342) / 224.f, mx, hx, my, hy;
+        mp_region(c, cy, &mx, &hx, &my, &hy);
+        if (wd > 0 && hw < hx * 0.8f) {
+            float lc = (c - mx) / hx, lhw = hw / hx, a = hud_anchor(lc - lhw, lc + lhw, 2 * fabsf(ht) / 264.f / hy);
+            if (a != 0) nv[3] = f2u(342 + 320.f * (1.f + mx + hx * (a + (lc - a) * 0.75f)));
+        }
+    } else if (gxr_widescreen && wd > 0 && wd < 240) {
         float c = xo / 320.f - 1.f, hw = wd / 320.f;
         float a = hud_anchor(c - hw, c + hw, 2 * fabsf(ht) / 264.f);
         if (a != 0) nv[3] = f2u(342 + 320.f * (1.f + a + (c - a) * 0.75f));
     }
+    if (nv_slot >= 0) { float ox, oy; nv_place(&ox, &oy); nv[0] = f2u(u2f(nv[0]) * 0.5f); nv[1] = f2u(u2f(nv[1]) * 0.5f);
+        nv[3] = f2u(342 + ox + (u2f(nv[3]) - 342) * 0.5f); nv[4] = f2u(342 + oy + (u2f(nv[4]) - 342) * 0.5f); }
     if (memcmp(nv, &xf_reg[0x1A], sizeof nv)) { fr_why = 326; flush_batch(); memcpy(&xf_reg[0x1A], nv, sizeof nv); xf_reg_dirty = 1; }
 }
 static void proj_apply(void)
 {
     for (int i = 0; i < 7; i++) xf_reg[0x20 + i] = proj_raw[i];
-    proj_wide_on = gxr_widescreen;
+    proj_wide_on = gxr_widescreen; proj_mp_on = gxr_mp_players;
     if (gxr_widescreen && proj_raw[6] == 0) {
         float sx = u2f(proj_raw[0]), sy = u2f(proj_raw[2]), r = sy != 0 ? sx / sy : 0;
         if (r < 0) r = -r;
-        if (r > 0.70f && r < 0.80f) { xf_reg[0x20] = f2u(sx * 0.75f); xf_reg[0x21] = f2u(u2f(proj_raw[1]) * 0.75f); }
+        float rlo = 0.70f, rhi = 0.80f;                   /* a 2-player half is 640x224: its 4:3-style projections are half as wide */
+        if (gxr_mp_players == 2) { rlo = 0.31f; rhi = 0.40f; }
+        if (r > rlo && r < rhi) { xf_reg[0x20] = f2u(sx * 0.75f); xf_reg[0x21] = f2u(u2f(proj_raw[1]) * 0.75f); }
         { static int lg = -1; if (lg < 0) lg = getenv("MOHF_PROJLOG") != NULL;
           if (lg) { static float seen[64]; static int ns; int k; for (k = 0; k < ns; k++) if (seen[k] == r + u2f(proj_raw[1])) break;
                     if (k == ns && ns < 64) { seen[ns++] = r + u2f(proj_raw[1]); fprintf(stderr, "proj: x %.4f ox %.4f y %.4f oy %.4f ratio %.4f %s\n", sx, u2f(proj_raw[1]), sy, u2f(proj_raw[3]), r, r > 0.70f && r < 0.80f ? "(narrowed)" : ""); } } }
@@ -133,16 +178,24 @@ void gxr_xf(u32 addr, u32 n, const u8 *w)
             if (r == 0x18 || r == 0x19) { xf_reg[r] = v; xf_reg_dirty = 1; continue; }  /* matrix indices: the CP copies are used */
             fr_why = 300 + r; flush_batch(); xf_reg[r] = v; xf_reg_dirty = 1; }
     }
-    if (proj_changed || proj_wide_on != gxr_widescreen) { proj_apply(); xf_reg_dirty = 1; st_epoch++; }
+    if (proj_changed || proj_wide_on != gxr_widescreen || proj_mp_on != gxr_mp_players) { proj_apply(); xf_reg_dirty = 1; st_epoch++; }
     if (vp_changed) vp_apply();
 }
-void gxr_xf_indexed(int array, u32 v)
+/* LOAD_INDX_A..D with the words already read (gxthread.c: the game thread reads them from RAM when it sends the command) */
+void gxr_xf_indexed_data(int array, u32 v, const u8 *p)
 {
-    u32 idx = v >> 16, n = ((v >> 12) & 0xF) + 1, addr = v & 0xFFF;
-    const u8 *p = ramp(cp_base[12 + array] + idx * cp_stride[12 + array], n * 4);
-    if (!p) return;
+    u32 n = ((v >> 12) & 0xF) + 1, addr = v & 0xFFF; (void)array;
     for (u32 i = 0; i < n; i++) if (addr + i < 0x1000) { u32 a2 = addr + i, v2 = be32(p + 4 * i); if (xf_mem[a2] == v2) continue;
         xf_mem_write(a2, v2); }
+}
+/* where an indexed load reads (CP array base 12..15 + index * stride) */
+u32 gxr_xf_indexed_addr(int array, u32 v) { return cp_base[12 + (array & 3)] + (v >> 16) * cp_stride[12 + (array & 3)]; }
+void gxr_xf_indexed(int array, u32 v)
+{
+    u32 n = ((v >> 12) & 0xF) + 1;
+    const u8 *p = ramp(gxr_xf_indexed_addr(array, v), n * 4);
+    if (!p) return;
+    gxr_xf_indexed_data(array, v, p);
 }
 
 /* ---------------- vertex formats ---------------- */
@@ -345,6 +398,9 @@ static u32 *gen_tris(u32 prim, u32 count, u32 b, u32 *t)
     case 0x90: for (u32 i = 0; i + 2 < count; i += 3) { *t++ = b + i; *t++ = b + i + 1; *t++ = b + i + 2; } break;
     case 0x98: for (u32 i = 0; i + 2 < count; i++) { if (i & 1) { *t++ = b + i + 1; *t++ = b + i; } else { *t++ = b + i; *t++ = b + i + 1; } *t++ = b + i + 2; } break;
     case 0xA0: for (u32 i = 1; i + 1 < count; i++) { *t++ = b; *t++ = b + i; *t++ = b + i + 1; } break;
+    case 0xA8: for (u32 i = 0; i + 1 < count; i += 2) { *t++ = b + i; *t++ = b + i + 1; } break;      /* lines (a GL_LINES batch) */
+    case 0xB0: for (u32 i = 0; i + 1 < count; i++) { *t++ = b + i; *t++ = b + i + 1; } break;          /* line strip */
+    case 0xB8: for (u32 i = 0; i < count; i++) *t++ = b + i; break;                                     /* points (a GL_POINTS batch) */
     }
     return t;
 }
@@ -478,6 +534,7 @@ static GLuint efb_fbo;
 #define EFB_W 640
 #define EFB_H 528
 static int scale_px = 1;
+static int mip_on = 1;            /* mipmaps (MOHF_MIPMAPS=0: top level only, as before) */
 static u64 hmem(const u8 *p, size_t n, u64 h);
 #include "gx_tex.inc"
 
@@ -511,6 +568,7 @@ int gxr_init(void *(*getproc)(const char *), u8 *r, u32 rs)
     ram = r; ram_size = rs;
     if (!gl_load(getproc)) return 0;
     { const char *e = getenv("MOHF_TEXMERGE"); tm_on = !(e && e[0] == '0'); }
+    { const char *e = getenv("MOHF_MIPMAPS"); mip_on = !(e && e[0] == '0'); }
     { const char *e = getenv("MOHF_NATIVE_SCALE");     /* internal resolution: 1 = 640x528, 2 = 1280x1056... */
       int sc = e && e[0] ? atoi(e) : 1; if (sc >= 1 && sc <= 6) scale_px = sc; }
     glGenFramebuffers(1, &efb_fbo); glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo);
@@ -598,6 +656,7 @@ static void apply_state(void)
     /* scissor: BP 0x20/0x21 with the 342 offset, and the 0x59 scissor offset */
     u32 s0 = bp[0x20], s1 = bp[0x21];
     int x0 = (int)(s0 >> 12 & 0x7FF) - 342, y0 = (int)(s0 & 0x7FF) - 342, x1 = (int)(s1 >> 12 & 0x7FF) - 342 + 1, y1 = (int)(s1 & 0x7FF) - 342 + 1;
+    if (nv_slot >= 0) { float ox, oy; nv_place(&ox, &oy); x0 = (int)ox + x0 / 2; x1 = (int)ox + (x1 + 1) / 2; y0 = (int)oy + y0 / 2; y1 = (int)oy + (y1 + 1) / 2; }
     if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (x1 > EFB_W) x1 = EFB_W; if (y1 > EFB_H) y1 = EFB_H;
     if (x1 > x0 && y1 > y0) { glEnable(GL_SCISSOR_TEST); glScissor(x0 * scale_px, (EFB_H - y1) * scale_px, (x1 - x0) * scale_px, (y1 - y0) * scale_px); }
     else glDisable(GL_SCISSOR_TEST);
@@ -817,7 +876,7 @@ static void textures_bind_slots(void)
         TexEnt *e = tslot[k].e;
         glActiveTexture(GL_TEXTURE0 + k);
         if (!e) { glBindTexture(GL_TEXTURE_2D, 0); continue; }
-        glBindTexture(GL_TEXTURE_2D, e->tex); tex_params(e, tslot[k].m0);
+        glBindTexture(GL_TEXTURE_2D, e->tex); tex_params(e, tslot[k].m0, tslot[k].m1);
     }
     glActiveTexture(GL_TEXTURE0);
 }
@@ -830,17 +889,37 @@ static u32 tev_maps(void)           /* the texture maps the TEV reads */
 }
 static int tev_one_map(void) { u32 m = tev_maps(); return m && !(m & (m - 1)); }
 /* the slot of the texture the next draw uses (0 when not merging) */
+/* split screen: player p's copy of a button picture (its own GL texture, drawn for p's device) */
+static TexEnt icon_alt[4][PK_N];
+static TexEnt *icon_alt_get(int p, TexEnt *e)
+{
+    if (p < 0 || p > 3 || e->icon <= 0 || e->icon >= PK_N) return e;
+    int v = prompts_pversion(p); if (!v) return e;
+    TexEnt *a = &icon_alt[p][e->icon];
+    if (!a->tex) { glGenTextures(1, &a->tex); a->icon_ver = 0; }
+    a->icon = e->icon; a->w = e->w; a->h = e->h; a->fmt = e->fmt; a->levels = 1; a->efb = 0;
+    if (a->icon_ver != v) {
+        int pw, ph; const u8 *px = prompts_rgba_p(p, e->icon, &pw, &ph); if (!px) return e;
+        if (tex_in_batch(a)) flush_batch();
+        glBindTexture(GL_TEXTURE_2D, a->tex); glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, pw, ph, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        a->params = 0; a->icon_ver = v;
+    }
+    return a;
+}
 static u32 tex_slot(void)
 {
     if (!tm_on || !tev_one_map()) return 0;
     if (!tex_dirty && tslot_batch == batch_id) return tslot_cur;
     int M = __builtin_ctz(tev_maps()), flip;
     TexEnt *e = tex_resolve(M, &flip);                  /* (may end the batch: a texture in it changed) */
-    u32 m0 = bp[0x80 + (M < 4 ? 0 : 0x20) + (M & 3)] & 0xFF;
+    if (icon_player >= 0 && e && e->icon > 0 && e->icon < PK_N) e = icon_alt_get(icon_player, e);
+    u32 m0 = bp[0x80 + (M < 4 ? 0 : 0x20) + (M & 3)] & 0x1FFFF, m1 = bp[0x84 + (M < 4 ? 0 : 0x20) + (M & 3)] & 0xFFFF;
     if (tslot_batch != batch_id) { tslot_n = 0; tslot_batch = batch_id; }
     int k; for (k = 0; k < tslot_n; k++) if (tslot[k].e == e) break;
-    if ((k < tslot_n && tslot[k].m0 != m0) || k == 16) { fr_why = 597; flush_batch(); tslot_n = 0; tslot_batch = batch_id; k = 0; }
-    if (k == tslot_n) { tslot[k].e = e; tslot[k].m0 = m0; tslot_n++; }
+    if ((k < tslot_n && (tslot[k].m0 != m0 || tslot[k].m1 != m1)) || k == 16) { fr_why = 597; flush_batch(); tslot_n = 0; tslot_batch = batch_id; k = 0; }
+    if (k == tslot_n) { tslot[k].e = e; tslot[k].m0 = m0; tslot[k].m1 = m1; tslot_n++; }
     tex_dirty = 0; tslot_cur = (u32)k | (u32)flip << 4;
     return tslot_cur;
 }
@@ -851,6 +930,7 @@ static void flush_batch_(void)
     double t1 = nowt();
     if (gl_dirty) { glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo); glViewport(0, 0, EFB_W * scale_px, EFB_H * scale_px); }
     apply_state(); gl_dirty = 0;
+    if (batch_prim) { glDisable(GL_CULL_FACE); gl_dirty = 1; }    /* GX does not cull lines and points; the next batch sets its state again */
     double t2 = nowt(); t_state += t2 - t1;
     shader_bind();
     double t3 = nowt(); t_shader += t3 - t2;
@@ -864,6 +944,15 @@ static void flush_batch_(void)
     if (xf_reg_dirty) { glBindBuffer(GL_UNIFORM_BUFFER, ubo_reg); glBufferData(GL_UNIFORM_BUFFER, sizeof xf_reg, xf_reg, GL_STREAM_DRAW); xf_reg_dirty = 0; }
     /* vertices and palette go into big ring buffers, written unsynchronised at increasing offsets (the
      * buffer is only orphaned when it wraps), so a batch costs no allocation and never waits for the GPU */
+    {   /* once the render thread runs: new storage for the three rings, so it can make them persistent (glq.c pbuf_data) */
+        static int rings_new; extern int glq_active(void);
+        if (!rings_new && glq_active()) { rings_new = 1;
+            glBindVertexArray(vao); glBindBuffer(GL_ARRAY_BUFFER, vbo);
+            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)VB_RING * sizeof(GV), NULL, GL_STREAM_DRAW);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)IB_RING * 4, NULL, GL_STREAM_DRAW);
+            glBindBuffer(GL_UNIFORM_BUFFER, ubo_pal); glBufferData(GL_UNIFORM_BUFFER, PAL_RING, NULL, GL_STREAM_DRAW);
+            pal_off = 0; vb_off = 0; ib_off = 0; }
+    }
     {
         GLintptr blk = ((GLintptr)pal_cap * 16 + ubo_align - 1) / ubo_align * ubo_align;
         if (pal_off + blk > PAL_RING) { glBindBuffer(GL_UNIFORM_BUFFER, ubo_pal); glBufferData(GL_UNIFORM_BUFFER, PAL_RING, NULL, GL_STREAM_DRAW); pal_off = 0; }
@@ -891,7 +980,8 @@ static void flush_batch_(void)
           if (sg->st == 0) {
               if (!ring) continue;
               if (cur) { glBindVertexArray(vao); cur = 0; }
-              glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)sg->n, GL_UNSIGNED_INT, (void *)((size_t)(ib_off + sg->a) * 4), (GLint)vb_off);
+              glDrawElementsBaseVertex(batch_prim == 1 ? 0x0001 /* GL_LINES */ : batch_prim == 2 ? 0x0000 /* GL_POINTS */ : GL_TRIANGLES,
+                                       (GLsizei)sg->n, GL_UNSIGNED_INT, (void *)((size_t)(ib_off + sg->a) * 4), (GLint)vb_off);
           } else {
               if (!cur) { glBindVertexArray(svao); cur = 1; }
               if (!lset || memcmp(lidx, sg->idx, sizeof lidx)) {
@@ -939,15 +1029,15 @@ static float hud_map(float c, float lo, float hi, float h, int edge)
 float gxr_hud_map(float c, float lo, float hi) { return hud_map(c, lo, hi, 0, lo <= -0.985f || hi >= 0.985f); }
 /* A piece that overlaps or nearly touches one already kept by a side (this frame or the last) goes with it: the compass's card slides
  * out of the compass toward the middle, and on its own it would be placed from the centre, apart from the compass. */
-static float hud_box[2][32][5]; static int hud_nbox[2]; static u64 hud_box_frame;
+static float hud_box[2][32][6]; static int hud_nbox[2]; static u64 hud_box_frame; static float hud_reg;   /* hud_reg: the split-screen view (mp_region) */
 static float hud_group(float a, float lo, float hi, float yl, float yh)
 {
     if (hud_box_frame != cur_frame) {                /* a new frame: this frame's boxes become the last frame's */
         memcpy(hud_box[1], hud_box[0], sizeof hud_box[0]); hud_nbox[1] = hud_nbox[0]; hud_nbox[0] = 0; hud_box_frame = cur_frame; }
     if (a == 0)
         for (int f = 0; f < 2 && a == 0; f++) for (int i = 0; i < hud_nbox[f]; i++) { const float *b = hud_box[f][i];
-            if (lo < b[1] + 0.12f && hi > b[0] - 0.12f && yl < b[3] && yh > b[2]) { a = b[4]; break; } }   /* touching, or nearly (the card turns) */
-    if (a != 0 && hud_nbox[0] < 32) { float *b = hud_box[0][hud_nbox[0]++]; b[0] = lo; b[1] = hi; b[2] = yl; b[3] = yh; b[4] = a; }
+            if (b[5] == hud_reg && lo < b[1] + 0.12f && hi > b[0] - 0.12f && yl < b[3] && yh > b[2]) { a = b[4]; break; } }   /* touching, or nearly (the card turns) */
+    if (a != 0 && hud_nbox[0] < 32) { float *b = hud_box[0][hud_nbox[0]++]; b[0] = lo; b[1] = hi; b[2] = yl; b[3] = yh; b[4] = a; b[5] = hud_reg; }
     return a;
 }
 /* pmv: each vertex's own position matrix (draws with per-vertex matrices: the compass's turning card), else pm for all */
@@ -962,6 +1052,13 @@ static void hud_narrow(GV *v, u32 count, u32 pm, const u8 *pmv)
         float c = p0 * (xff(m) * v[i].pos[0] + xff(m + 1) * v[i].pos[1] + xff(m + 2) * v[i].pos[2] + xff(m + 3)) + p1;
         float d = q0 * (xff(m + 4) * v[i].pos[0] + xff(m + 5) * v[i].pos[1] + xff(m + 6) * v[i].pos[2] + xff(m + 7)) + q1;
         if (c < lo) lo = c; if (c > hi) hi = c; if (d < yl) yl = d; if (d > yh) yh = d;
+    }
+    /* split screen: each player's HUD is drawn into that player's own viewport, so these are already the view's own
+       units; only the grouping below must not mix views (hud_reg: the viewport) */
+    hud_reg = u2f(xf_reg[0x1D]) * 1024.f + u2f(xf_reg[0x1E]);
+    for (u32 i = 0; i < count; i++) {
+        u32 m = ((pmv ? pmv[i] : pm) & 63) * 4;
+        float c = p0 * (xff(m) * v[i].pos[0] + xff(m + 1) * v[i].pos[1] + xff(m + 2) * v[i].pos[2] + xff(m + 3)) + p1;
         nl += c <= -0.985f; nr += c >= 0.985f;
     }
     { static int lg = -1; if (lg < 0) { const char *e = getenv("MOHF_HUDLOG"); lg = e ? atoi(e) : 0; }    /* 1: every 30th frame, 2: all */
@@ -969,9 +1066,15 @@ static void hud_narrow(GV *v, u32 count, u32 pm, const u8 *pmv)
     if (hi - lo > 1.8f) return;                       /* nearly the whole width: leave it */
     /* along a screen edge: the scope's surround, which also runs most of the screen's height (the compass's card, turning,
        can reach the left edge with two corners for a moment: it must not switch to edge mode then) */
-    int edge = (nl >= 2 || nr >= 2) && yh - yl > 1.2f;
+    int edge = (nl >= 2 || nr >= 2) && yh - yl > (gxr_mp_players >= 2 ? 1.9f : 1.2f);   /* split screen: the radar's
+       picture touches the view's side too; only a piece the view's whole height is a surround */
+    if (edge && hi - lo < 0.1f) return;               /* a thin line along the side (split screen: the view's coloured edge) stays there */
     float h = yh - yl, an = 0;
-    if (!edge) { an = hud_anchor(lo, hi, h); if (h <= 0.9f && fabsf(lo + hi) >= 0.08f) an = hud_group(an, lo, hi, yl, yh); }
+    if (gxr_mp_players == 2) h *= 0.5f;               /* a 2-player view is half the screen's height: its units are twice as tall */
+    /* a tall piece reaching the view's middle line (the scope's quarter circles, its reticle) is placed from the centre
+       and never joins a side's group (2 players: a quarter circle counts half as tall and nearly touches the radar's box) */
+    int mid = lo <= 0.001f && hi >= -0.001f && yh - yl >= 0.9f;
+    if (!edge && !mid) { an = hud_anchor(lo, hi, h); if (h <= 0.9f && fabsf(lo + hi) >= 0.08f) an = hud_group(an, lo, hi, yl, yh); }
     for (u32 i = 0; i < count; i++) {
         u32 m = ((pmv ? pmv[i] : pm) & 63) * 4; float m0 = xff(m);
         if (fabsf(m0) < 1e-6f) continue;
@@ -1001,6 +1104,23 @@ static void icon_box(int kind, GV *v, u32 count, u32 pm, const u8 *pmv)
     IconBox *b = &ib_cur[ib_ncur++]; b->kind = kind;
     b->x0 = (lo + 1) * 320; b->x1 = (hi + 1) * 320; b->y0 = (1 - yh) * H / 2; b->y1 = (1 - yl) * H / 2;
 }
+/* split screen: the player whose part of the screen a button picture is drawn in (its centre through the projection
+   and the viewport, in the EFB's pixels: 640 x 448), -1 not known */
+static int icon_player_of(GV *v, u32 count, u32 pm)
+{
+    float p0 = u2f(proj_raw[0]), p1 = u2f(proj_raw[1]), q0 = u2f(proj_raw[2]), q1 = u2f(proj_raw[3]);
+    if (proj_raw[6] != 1 || p0 == 0 || !count) return -1;
+    float sx = 0, sy = 0; u32 m = (pm & 63) * 4;
+    for (u32 i = 0; i < count; i++) {
+        sx += p0 * (xff(m) * v[i].pos[0] + xff(m + 1) * v[i].pos[1] + xff(m + 2) * v[i].pos[2] + xff(m + 3)) + p1;
+        sy += q0 * (xff(m + 4) * v[i].pos[0] + xff(m + 5) * v[i].pos[1] + xff(m + 6) * v[i].pos[2] + xff(m + 7)) + q1;
+    }
+    sx /= count; sy /= count;
+    float x = u2f(xf_reg[0x1D]) - 342 + sx * u2f(xf_reg[0x1A]), y = u2f(xf_reg[0x1E]) - 342 + sy * u2f(xf_reg[0x1B]);
+    int n = gxr_icon_split, right = x >= 320, low = y >= 224;
+    if (n == 2) return low;
+    return right + 2 * low;
+}
 int gxr_icon_boxes(int *kind, float (*box)[4], int max)    /* (any thread) the last frame's button pictures */
 {
     for (int tries = 0; tries < 4; tries++) {
@@ -1014,15 +1134,19 @@ int gxr_icon_boxes(int *kind, float (*box)[4], int max)    /* (any thread) the l
 void gxr_draw(u8 op, u32 count, const u8 *data)
 {
     int vat = op & 7, prim = op & 0xF8;
-    if (count == 0 || gxr_skip) return;
-    if (prim >= 0xA8) return;           /* lines and points: later */
+    if (count == 0 || gxr_skip || nv_skip) return;
+    { static int ml = -1; static unsigned long long nd, nm; if (ml < 0) { const char *e = getenv("MOHF_MTXLOG"); ml = e && e[0] == '1'; }
+      if (ml && !(cp_vcd_lo & 1)) { nd++; if ((cp_matidx_a & 63) != (xf_reg[0x18] & 63)) { nm++; if (nm < 40 || !(nm % 5000)) fprintf(stderr, "MTX draw %llu: CP pos matrix %u, XF %u (%llu of %llu differ)\n", nd, cp_matidx_a & 63, xf_reg[0x18] & 63, nm, nd); } } }
+    /* lines and points go in batches of their own, drawn through a geometry shader that makes them quads */
+    int bm = prim >= 0xB8 ? 2 : prim >= 0xA8 ? 1 : 0;
+    if (bm != batch_prim) { fr_why = 596; flush_batch(); batch_prim = bm; }
     if (!pal_room(256) || pend_n + count > VB_RING || pidx_n + count * 3 + 6 > IB_RING) { fr_why = 598; flush_batch(); }
     if (pend_n + count > pend_cap) { pend_cap = (pend_n + count) * 2; pend = realloc(pend, pend_cap * sizeof(GV)); }
     if (pidx_n + count * 3 + 6 > pidx_cap) { pidx_cap = (pidx_n + count * 3 + 6) * 2; pidx = realloc(pidx, pidx_cap * 4); }
     g_slot = tex_slot();
     int icon = (tm_on && tev_one_map() && tslot_batch == batch_id && (g_slot & 15) < (u32)tslot_n && tslot[g_slot & 15].e) ? ((TexEnt *)tslot[g_slot & 15].e)->icon : 0;
     /* (widescreen 2D draws are narrowed as they are decoded: not from the cache; nor are the button pictures, whose places are noted) */
-    if (gc_on && data >= ram && data < ram + ram_size && !(cp_vcd_lo & 0x1FE) && !(gxr_widescreen && proj_raw[6] == 1) && !icon && gc_draw(op, count, data)) return;
+    if (!bm && gc_on && data >= ram && data < ram + ram_size && !(cp_vcd_lo & 0x1FE) && !(gxr_widescreen && proj_raw[6] == 1) && !icon && gc_draw(op, count, data)) return;
     double t0 = nowt();
     int vs = gxr_vertex_size(vat);
     GV *v = pend + pend_n;
@@ -1063,6 +1187,10 @@ void gxr_draw(u8 op, u32 count, const u8 *data)
         if (icon) icon_box(icon, v, count, 0, pmv);
     }
     t_xform += nowt() - t0;
+    if (icon && icon < PK_N && gxr_icon_split && !icon_redo) {   /* split screen: whose part of the screen is it in? draw it again with that player's picture */
+        int p = icon_player_of(v, count, (cp_vcd_lo & 0x1FF) ? 0 : (cp_matidx_a & 63));
+        if (p >= 0) { icon_redo = 1; icon_player = p; tex_dirty = 1; gxr_draw(op, count, data); icon_player = -1; tex_dirty = 1; icon_redo = 0; return; }
+    }
     u32 st = pidx_n, *t = gen_tris((u32)prim, count, pend_n, pidx + pidx_n);
     pidx_n = (u32)(t - pidx); pend_n += count; seg_ring(st, pidx_n - st);
 }
@@ -1075,10 +1203,11 @@ void gxr_bp(u32 v)
     u8 r = v >> 24; u32 d = v & 0xFFFFFF;
     /* masked write: BP 0xFE sets the mask for the next write */
     if (r == 0xFE) { mask = d; return; }
+    if (r == 0xD0) { nv_tag(d); return; }                /* ours: whose view follows */
     u32 nv = (bp[r] & ~mask) | (d & mask);
     int texreg = (r >= 0x80 && r < 0xC0) || r == 0x64 || r == 0x65;
     if (texreg && (nv != bp[r] || r == 0x65)) tex_dirty = 1;
-    if (r >= 0x30 && r < 0x40) {}                   /* texture coordinate scales: GL coordinates are normalised already */
+    if (r >= 0x30 && r < 0x40) { if (batch_prim && nv != bp[r]) { fr_why = r; flush_batch(); } }   /* texture coordinate scales: GL coordinates are normalised already (the line / point offset bits matter to line and point batches) */
     else if (texreg && tm_on && (tev_maps() == 0 || tev_one_map())) {}   /* texture merging: the next draw picks up the new texture */
     else if (nv != bp[r] || r == 0x52 || r == 0x65 || r == 0x45) { fr_why = r; flush_batch(); }
     if (r == 0x00 || (r >= 0x28 && r < 0x30)) tev_maps_ok = 0;
@@ -1102,7 +1231,7 @@ static void efb_copy(u32 v)
     int x = tl & 0x3FF, y = (tl >> 10) & 0x3FF, w = (wh & 0x3FF) + 1, h = ((wh >> 10) & 0x3FF) + 1;
     u32 dest = bp[0x4B] << 5;
     int to_xfb = (v >> 14) & 1, clear = (v >> 11) & 1;
-    if (gxr_skip) return;
+    if (gxr_skip || (nv_skip && !to_xfb)) return;
     st_copies++;
     glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo);
     if (to_xfb) {
@@ -1111,7 +1240,7 @@ static void efb_copy(u32 v)
         int sl = -1, old = 0;
         for (int i = 0; i < XS; i++) { if (xs_addr[i] == (dest & 0x01FFFFFFu)) sl = i; if (xs_when[i] < xs_when[old]) old = i; }
         if (sl < 0) { sl = old; xs_addr[sl] = dest & 0x01FFFFFFu; }
-        { static int lg = -1; if (lg < 0) lg = getenv("MOHF_XFBLOG") != NULL; if (lg) fprintf(stderr, "XFB copy %llu -> %08X slot %d clear %d cm0 %03X zm %02X\n", (unsigned long long)cur_frame, dest, sl, clear, bp[0x41] & 0xFFF, bp[0x40] & 0xFF); }
+        { static int lg = -1; if (lg < 0) lg = getenv("MOHF_XFBLOG") != NULL; if (lg) fprintf(stderr, "XFB copy %llu -> %08X slot %d clear %d h %d cm0 %03X zm %02X\n", (unsigned long long)cur_frame, dest, sl, clear, h, bp[0x41] & 0xFFF, bp[0x40] & 0xFF); }
         xs_when[sl] = cur_frame; xs_rect[sl][0] = x; xs_rect[sl][1] = y; xs_rect[sl][2] = w; xs_rect[sl][3] = h; xs_last = sl;
         xfb_fbo = xs_fbo[sl];
         glBindFramebuffer(GL_READ_FRAMEBUFFER, efb_fbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, xfb_fbo);
@@ -1338,3 +1467,5 @@ void gxr_stats(char *out, int n)
              (unsigned long long)st_frames, (unsigned long long)st_draws, (unsigned long long)st_tris,
              (unsigned long long)st_shaders, (unsigned long long)st_textures, (unsigned long long)st_copies);
 }
+/* running totals of shader programs built and textures uploaded (main.c's hitch log; read from another thread: only a hint) */
+void gxr_counts(unsigned long long *shaders, unsigned long long *textures) { *shaders = st_shaders; *textures = st_textures; }

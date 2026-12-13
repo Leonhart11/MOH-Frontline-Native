@@ -9,6 +9,8 @@ int gxr_init(void *(*getproc)(const char *), u8 *ram, u32 ram_size);
 void gxr_cp(u8 reg, u32 v);
 void gxr_xf(u32 addr, u32 n, const u8 *be_words);           /* LOAD_XF_REG */
 void gxr_xf_indexed(int array, u32 v);                      /* LOAD_INDX_A..D */
+void gxr_xf_indexed_data(int array, u32 v, const u8 *be_words);   /* the same with the words read on the game thread */
+u32 gxr_xf_indexed_addr(int array, u32 v);
 void gxr_bp(u32 v);
 void gxr_draw(u8 op, u32 count, const u8 *data);            /* op = 0x80..0xBF */
 int gxr_vertex_size(int vat);

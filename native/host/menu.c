@@ -20,6 +20,8 @@
 
 const char *host_disc_root(void);
 extern int g_state_slot;
+#include "net.h"
+extern volatile int mohf_ws_off;
 
 /* ---- the kit's live settings (kit/module-src/mod: mouse, field of view, widescreen, crosshair) ---- */
 #ifdef _WIN32
@@ -163,7 +165,9 @@ static const char *f_sens(const Item *it) { static char b[16]; snprintf(b, sizeo
 static const char *f_slot(const Item *it) { static char b[16]; snprintf(b, sizeof b, "%d", it->v); return b; }
 static const char *f_dd(const Item *it) { static char b[16]; if (it->v == 100) return "Original"; snprintf(b, sizeof b, "%d%%", it->v); return b; }
 static const char *f_cross(const Item *it) { return it->v ? "Always on" : "Game default"; }
-static const char *f_fps(const Item *it) { return it->v ? "Uncapped" : "60 (original)"; }
+static const int fps_lim[] = { 30, 60, 120, 144, 240, 0 };      /* the Frame Limit choices; 0 = unlimited */
+static const char *f_fps(const Item *it) { static char b[16]; if (!fps_lim[it->v]) return "Unlimited"; snprintf(b, sizeof b, "%d fps", fps_lim[it->v]); return b; }
+static const char *f_vsync(const Item *it) { return it->v == 2 ? "G-Sync / FreeSync" : it->v ? "On" : "Off"; }
 static const char *f_padkind(const Item *it) { (void)it; return input_pad_family_name(); }
 static const char *f_link(const Item *it) { (void)it; return "..."; }
 void gxt_sync(void);
@@ -171,7 +175,23 @@ static void a_scale(int v) { gxt_sync(); gxr_set_scale(v); }
 static void a_ws(int v) { mohf_set_widescreen(v); }
 static void a_fov(int v) { mohf_set_fov(v / 100.0); }
 static void a_cross(int v) { mohf_set_crosshair(v); }
-void mohf_uncap_set_enabled(int on); static void a_fps(int v) { mohf_uncap_set_enabled(v); }
+void mohf_uncap_set_enabled(int on);
+void mohf_uncap_set_cap(double fps);
+/* the missions' frame cap: the Frame Limit, and with G-Sync / FreeSync no higher than 3 under the refresh rate */
+static void fps_apply(int idx, int vsync)
+{
+    int lim = fps_lim[idx], hz = plat_refresh_hz();
+    char e[32]; snprintf(e, sizeof e, "MOHF_MAX_FPS=%d", lim ? lim : -1);   /* (read again when the window goes fullscreen) */
+#ifdef _WIN32
+    _putenv(e);
+#else
+    putenv(strdup(e));
+#endif
+    if (vsync == 2 && hz > 33 && (!lim || lim > hz - 3)) lim = hz - 3;
+    mohf_uncap_set_enabled(1); mohf_uncap_set_cap(lim);
+}
+static void a_fps(int v);
+static void a_vsync(int v);
 static void a_sens(int v) { mohf_set_sens(v * 0.05f); }
 static void a_zoom(int v) { mohf_set_zoom(v / 100.0f); }
 static void a_wheel(int v) { mohf_set_wheel(v); }
@@ -179,8 +199,8 @@ static void a_vol(int v) { g_volume = v; }
 static void a_slot(int v) { g_state_slot = v; }
 static void a_none(int v) { (void)v; }
 extern int g_draw_dist; static void a_dd(int v) { g_draw_dist = v; }
-enum { I_SCALE = 1, I_WS, I_FOV, I_DD, I_CROSS, I_FPS, I_SENS = 8, I_ZOOM, I_INVX, I_INVY, I_WHEEL, I_DIRECT, I_VOL = 15, I_SKIP = 17, I_AUTOSAVE, I_SLOT,
-       I_PADKIND = 21, I_MAPKB, I_MAPPAD };
+enum { I_SCALE = 1, I_WS, I_FOV, I_DD, I_CROSS, I_FPS, I_VSYNC, I_SENS = 9, I_ZOOM, I_INVX, I_INVY, I_WHEEL, I_DIRECT, I_VOL = 16, I_SKIP = 18, I_AUTOSAVE, I_SLOT,
+       I_PADKIND = 22, I_MAPKB, I_MAPPAD };
 static Item items[] = {
     { "GRAPHICS", K_HEAD },
     { "Resolution", K_INT, 3, 1, 6, 1, f_scale, a_scale, "The game's internal resolution" },
@@ -188,7 +208,8 @@ static Item items[] = {
     { "Field of View", K_INT, 100, 50, 150, 5, f_pct, a_fov, NULL },
     { "Draw Distance", K_INT, 200, 100, 400, 25, f_dd, a_dd, "How far away things are still drawn" },
     { "Crosshair", K_INT, 0, 0, 1, 1, f_cross, a_cross, NULL },
-    { "Frame Rate", K_INT, 0, 0, 1, 1, f_fps, a_fps, "Uncapped: missions run at your screen's refresh rate" },
+    { "Frame Limit", K_INT, 1, 0, 5, 1, f_fps, a_fps, "The most frames a second in missions" },
+    { "VSync", K_INT, 0, 0, 2, 1, f_vsync, a_vsync, "No tearing. G-Sync / FreeSync: caps 3 under the refresh rate" },
     { "CONTROLS", K_HEAD },
     { "Mouse Sensitivity", K_INT, 4, 1, 40, 1, f_sens, a_sens, NULL },
     { "Zoomed Sensitivity", K_INT, 50, 5, 100, 5, f_pct, a_zoom, "Mouse speed while aiming or zoomed in" },
@@ -208,6 +229,16 @@ static Item items[] = {
     { "Controller Buttons", K_LINK, 0, 0, 0, 0, f_link, NULL, "Choose the controller button for each action" },
 };
 #define N_ITEMS ((int)(sizeof items / sizeof items[0]))
+static void a_fps(int v) { fps_apply(v, items[I_VSYNC].v); }
+static void a_vsync(int v) { plat_vsync_want = v; fps_apply(items[I_FPS].v, v); }
+static int env_i(const char *n, int d);
+static int fps_idx(void)     /* the Frame Limit choice from MOHF_MAX_FPS (-1 unlimited; another number: the closest choice) */
+{
+    int m = env_i("MOHF_MAX_FPS", 60), best = 1;
+    if (m < 0) return 5;
+    for (int i = 0; i < 5; i++) if (abs(fps_lim[i] - m) < abs(fps_lim[best] - m)) best = i;
+    return best;
+}
 
 static int m_open, m_sel = 1, m_inited, m_hold_neutral, m_rep, m_last;
 static int m_page, m_rsel, m_capture;             /* page 0: settings; 1: keyboard buttons; 2: controller buttons */
@@ -219,8 +250,20 @@ static int selectable(int i) { return items[i].kind != K_HEAD && items[i].kind !
 static int m_live;   /* the screen has been opened once: its values are the live ones */
 static int env_i(const char *n, int d);
 int menu_autosave(void) { return m_live ? items[I_AUTOSAVE].v : env_i("MOHF_AUTOSAVE", 1); }
-int menu_widescreen(void) { return mohf_widescreen(); }
-int menu_active(void) { return m_open || m_hold_neutral; }
+int menu_widescreen(void) { return g_net ? g_ns.ws && !mohf_ws_off : mohf_widescreen(); }   /* online: the host's setting for everyone */
+int menu_widescreen_setting(void) { return mohf_widescreen_setting(); }
+double menu_fov(void) { return mohf_fov(); }
+void menu_net_neutral(void) { mohf_set_fov(1.0); mohf_set_widescreen(0); mohf_set_crosshair(0); }   /* online: the kit's hooks do nothing; the session's values are used (host_net_persp, menu_widescreen) */
+#ifdef _WIN32
+int mohf_mouse_setting(void);
+int menu_mouse_direct(void) { return mohf_mouse_setting(); }
+#else
+int menu_mouse_direct(void) { return 0; }
+#endif
+static int m_exit;                                 /* the Exit to Desktop box (below) */
+static void exit_input(int now);
+static int m_net; static void net_input(int now); static void draw_net_box(void); static void draw_net_note(void);   /* Offline / Online (online.inc) */
+int menu_active(void) { return m_open || m_hold_neutral || m_exit || m_net; }
 
 static int env_i(const char *n, int d) { const char *e = getenv(n); return e && e[0] ? atoi(e) : d; }
 static void menu_init(void)
@@ -241,7 +284,7 @@ static void read_live(void)
 {
     m_live = 1;
     items[I_SCALE].v = gxr_get_scale(); items[I_WS].v = mohf_widescreen_setting() ? 1 : 0;
-    items[I_FOV].v = (int)(mohf_fov() * 100 + 0.5); items[I_CROSS].v = mohf_crosshair() ? 1 : 0; items[I_DD].v = g_draw_dist; items[I_FPS].v = env_i("MOHF_UNCAP", 0) ? 1 : 0;
+    items[I_FOV].v = (int)(mohf_fov() * 100 + 0.5); items[I_CROSS].v = mohf_crosshair() ? 1 : 0; items[I_DD].v = g_draw_dist; items[I_FPS].v = fps_idx(); items[I_VSYNC].v = plat_vsync_want;
     items[I_SENS].v = (int)(mohf_get_sens() / 0.05f + 0.5f); items[I_ZOOM].v = (int)(mohf_get_zoom() * 100 + 0.5f);
     items[I_INVX].v = mohf_get_invert_x(); items[I_INVY].v = mohf_get_invert_y(); items[I_WHEEL].v = mohf_get_wheel();
     items[I_DIRECT].v = env_i("MOHF_MOUSE_DIRECT", 1) ? 1 : 0; items[I_VOL].v = g_volume;
@@ -257,7 +300,7 @@ static void save_ini(void)
         W("NativeScale", items[I_SCALE].v); W("Fov", items[I_FOV].v); W("Crosshair", items[I_CROSS].v);
         W("DirectSens", items[I_SENS].v); W("ZoomSens", items[I_ZOOM].v); W("InvertX", items[I_INVX].v); W("InvertY", items[I_INVY].v);
         W("WheelZoom", items[I_WHEEL].v); W("DirectMouse", items[I_DIRECT].v); W("Volume", items[I_VOL].v);
-        W("SkipIntro", items[I_SKIP].v); W("DrawDistance", items[I_DD].v); W("AutoSave", items[I_AUTOSAVE].v); W("Uncapped", items[I_FPS].v);
+        W("SkipIntro", items[I_SKIP].v); W("DrawDistance", items[I_DD].v); W("AutoSave", items[I_AUTOSAVE].v); W("FrameLimit", fps_lim[items[I_FPS].v]); W("NativeVSync", items[I_VSYNC].v);
         #undef W
     }
     if (gfx) WritePrivateProfileStringA("Settings", "AspectRatio", items[I_WS].v ? "1" : "0", gfx);
@@ -277,7 +320,7 @@ void menu_open_page(int page)
     if (page < 0) page = input_active_kbm() || input_pad_family() == PAD_NONE ? 1 : 2;
     m_page = page; m_rsel = 0;
 }
-void menu_toggle(void) { if (m_open) menu_close(); else menu_open_now(); }
+void menu_toggle(void) { if (m_exit || m_net) return; if (m_open) menu_close(); else menu_open_now(); }
 
 static void change(int dir)
 {
@@ -297,6 +340,8 @@ void menu_input(u32 hi)
     int a = b0 & 0x01, b = (b0 & 0x02) || (b0 & 0x10);
     int now = up | down << 1 | left << 2 | right << 3 | a << 4 | b << 5;
     if (m_hold_neutral) { if (!now) m_hold_neutral = 0; m_last = now; return; }
+    if (m_exit) { exit_input(now); return; }
+    if (m_net) { net_input(now); return; }
     if (!m_open) return;
     if (m_capture) {                                     /* waiting for the new key / button */
         int r = input_capture_poll(m_rsel);
@@ -360,16 +405,108 @@ static void draw_hint(void)
     int fam = input_pad_family();
     const char *key = input_active_kbm() || fam == PAD_NONE ? "F1" : fam == PAD_SONY ? "SHARE" : fam == PAD_NINTENDO ? "-" : "VIEW";
     float x = 600 - text_w(&f_small, "PC SETTINGS", 1.0f), y = where == 1 ? 434 : 436;   /* in line with the game's own prompts */
-    float kw = text_w(&f_small, key, 1.0f) + 10;
     gxr_ov_anchor = 1;                      /* widescreen: stays by the right edge, next to the game's QUIT */
-    gxr_ov_quad(1, x - kw - 6, y - 2, kw, 15, 0, 0, 1, 1, 0x404040C0);
-    text(&f_small, x - kw / 2 - 6, y + 1, 1.0f, 0xFFFFFFFF, key, 1, 0);
+    static int tex, tver = -1; int pv = prompts_version();
+    if (pv && pv != tver) { int w, h, v; const u8 *px = prompts_hint_rgba(&w, &h, &v); if (!tex) tex = gxr_ov_texture(px, w, h); else gxr_ov_texture_set(tex, px, w, h); tver = v; }
+    if (pv && tex) gxr_ov_quad(tex, x - 27, y - 7, 26, 26, 0, 0, 1, 1, 0xFFFFFFFF);   /* a key / button picture like the game's prompts */
+    else {
+        float kw = text_w(&f_small, key, 1.0f) + 10;
+        gxr_ov_quad(1, x - kw - 6, y - 2, kw, 15, 0, 0, 1, 1, 0x404040C0);
+        text(&f_small, x - kw / 2 - 6, y + 1, 1.0f, 0xFFFFFFFF, key, 1, 0);
+    }
     text(&f_small, x, y + 1, 1.0f, 0xFFFFFFFF, "PC SETTINGS", 0, 0);
     gxr_ov_anchor = 0;
 }
+/* ---------------- Exit to Desktop (the main menu) ----------------
+ * The main menu (the desk) gets one more prompt, in its top-left corner: B (Esc on the keyboard) EXIT TO
+ * DESKTOP. B does nothing on the game's own main menu, so it is taken here: it opens a YES / NO box in the style of
+ * the settings screen, and YES closes the game the same way as the window's close button. The mouse clicks the
+ * prompt like the game's own ones (host_menu_hit -> 40 + PK_B). MOHF_EXIT_PROMPT=0 turns it off. */
+static int m_exit_sel = 1;                 /* the box is open; 0 YES, 1 NO */
+static float ex_r[4] = { -1, -1, -1, -1 };          /* the prompt as drawn last (overlay 640x480, before widescreen) */
+static float ex_yes[4], ex_no[4];                  /* the box's two choices, for the mouse */
+static int exit_enabled(void) { static int on = -1; if (on < 0) on = env_i("MOHF_EXIT_PROMPT", 1) != 0; return on; }
+static int exit_where(void) { extern int host_hint_where(void); return exit_enabled() && !m_open && !m_exit && !m_net && host_hint_where() == 2; }
+static float ws_x(float x) { extern int gxr_widescreen; return gxr_widescreen ? 320 + (x - 320) * 0.75f : x; }   /* as gxr_ov_quad places it (anchor 0) */
+static float ws_xl(float x) { extern int gxr_widescreen; return gxr_widescreen ? x * 0.75f : x; }                /* ... anchored to the left edge (-1) */
+/* the pad, every SI poll before the game reads it: B on the main menu opens the box (and the game doesn't see it) */
+void menu_exit_check(u32 *hi)
+{
+    static int prev_b;
+    int b = (*hi >> 24) & 0x02, edge = b && !prev_b; prev_b = b;
+    if (!edge || m_hold_neutral || !exit_where()) return;
+    menu_init(); m_exit = 1; m_exit_sel = 1; m_last = ~0; mohf_mouse_suspended = 1;   /* the box takes the pad from now on (menu_active); m_last: B is already down */
+}
+/* host_menu_hit: is the cursor (the game's 640x480 as shown) on the prompt? */
+int menu_exit_hit(float x, float y)
+{
+    if (ex_r[0] < 0 || !exit_where()) return 0;
+    return x >= ws_xl(ex_r[0]) && x < ws_xl(ex_r[2]) && y >= ex_r[1] && y < ex_r[3];
+}
+static void exit_close(void) { m_exit = 0; m_hold_neutral = 1; mohf_mouse_suspended = 0; }
+static void exit_input(int now)
+{
+    int press = now & ~m_last; m_last = now;
+    int mx, my, clicks, wheel;
+    if (input_mouse(&mx, &my, &clicks, &wheel)) {
+        int ww, wh; plat_window_size(&ww, &wh);
+        float aspect = menu_widescreen() ? 16.f / 9.f : 4.f / 3.f;
+        int dw = ww, dh = (int)(ww / aspect); if (dh > wh) { dh = wh; dw = (int)(wh * aspect); }
+        float x = dw ? (mx - (ww - dw) / 2) * 640.f / dw : 0, y = dh ? (my - (wh - dh) / 2) * 480.f / dh : 0;
+        static float lx, ly; int moved = fabsf(x - lx) + fabsf(y - ly) > 1; lx = x; ly = y;
+        int hover = -1;
+        for (int k = 0; k < 2; k++) { const float *r = k ? ex_no : ex_yes; if (x >= ws_x(r[0]) && x < ws_x(r[2]) && y >= r[1] && y < r[3]) hover = k; }
+        if (hover >= 0 && (moved || clicks)) m_exit_sel = hover;
+        if ((clicks & 1) && hover >= 0) press |= 16;
+        if (clicks & 2) press |= 32;
+    }
+    if (press & 4) m_exit_sel = 0;                  /* left: YES */
+    if (press & 8) m_exit_sel = 1;                  /* right: NO */
+    if (press & 3) m_exit_sel ^= 1;                 /* up / down: the other one */
+    if (press & 16) { if (m_exit_sel == 0) { extern void host_quit(void); exit_close(); host_quit(); } else exit_close(); }
+    else if (press & 32) exit_close();
+}
+/* the prompt, in the top-left corner (the user's choice: at the bottom it sat on the game's own prompts); widescreen: by the left edge */
+static void draw_exit_prompt(void)
+{
+    if (!exit_where() || !f_small.ok) { ex_r[0] = -1; return; }
+    const float x = 22, y = 18, d = 24;            /* the game's prompt pictures are about 22 across */
+    gxr_ov_anchor = -1;
+    int t = prompt_tex(PK_B);
+    if (t > 1) gxr_ov_quad(t, x - 2, y - 5, d + 4, d + 4, 0, 0, 1, 1, 0xFFFFFFFF);
+    else { gxr_ov_quad(t_disc, x, y - 3, d - 2, d - 2, 0, 0, 1, 1, 0xC02020FF); text(&f_small, x + d / 2 - 1, y + 1, 1.0f, 0xFFFFFFFF, "B", 1, 0); }
+    const float sc = 1.2f;
+    text(&f_small, x + d + 6, y, sc, 0xFFFFFFFF, "EXIT TO DESKTOP", 0, 0);
+    gxr_ov_anchor = 0;
+    ex_r[0] = x - 4; ex_r[1] = y - 8; ex_r[2] = x + d + 6 + text_w(&f_small, "EXIT TO DESKTOP", sc) + 4; ex_r[3] = y + 18;
+}
+static void draw_exit_box(void)
+{
+    const u32 yellow = 0xE6D45AFF, white = 0xFFFFFFFF, grey = 0x9A9A9AFF;
+    gxr_ov_quad(1, 0, 0, 640, 480, 0, 0, 1, 1, 0x000000A0);
+    const float bx = 150, by = 170, bw = 340, bh = 150;
+    gxr_ov_quad(1, bx, by, bw, bh, 0, 0, 1, 1, 0x000000D0);
+    gxr_ov_quad(1, bx, by, bw, 2, 0, 0, 1, 1, 0xE6D45A90); gxr_ov_quad(1, bx, by + bh - 2, bw, 2, 0, 0, 1, 1, 0xE6D45A90);
+    text(&f_menu, 320, by + 16, 1.2f, yellow, "EXIT TO DESKTOP", 1, 1);
+    text(&f_small, 320, by + 54, 1.0f, grey, "Close the game?", 1, 0);
+    const char *lab[2] = { "YES", "NO" }; const float cx[2] = { 255, 385 }, ry = by + 82, rw = 96, rh = 26;
+    for (int k = 0; k < 2; k++) {
+        int sel = k == m_exit_sel; float *r = k ? ex_no : ex_yes;
+        r[0] = cx[k] - rw / 2; r[1] = ry - 3; r[2] = cx[k] + rw / 2; r[3] = ry - 3 + rh;
+        if (sel) gxr_ov_quad(1, r[0], r[1], rw, rh, 0, 0, 1, 1, 0xFFFFFF18);
+        text(&f_menu, cx[k], ry, 0.95f, sel ? white : grey, lab[k], 1, 1);
+    }
+    float px = 214, py = by + bh + 12;
+    button(px, py - 1, 18, 0x10A060FF, "A"); text(&f_small, px + 24, py + 2, 1.0f, white, "SELECT", 0, 0); px += 24 + text_w(&f_small, "SELECT", 1.0f) + 26;
+    button(px, py - 1, 18, 0xC02020FF, "B"); text(&f_small, px + 24, py + 2, 1.0f, white, "GO BACK", 0, 0);
+}
+#include "online.inc"
 void menu_draw(void)
 {
-    if (!m_open) { if (!m_inited) menu_init(); draw_hint(); draw_toast(); return; }
+    if (m_exit) { draw_exit_box(); return; }
+    if (m_net) { if (!m_inited) menu_init(); draw_net_box(); return; }
+    if (g_net) { if (!m_inited) menu_init(); draw_net_note(); draw_toast(); return; }
+    if (!m_open) { if (!m_inited) menu_init(); draw_hint(); draw_exit_prompt(); draw_toast(); return; }
     gxr_ov_quad(1, 0, 0, 640, 480, 0, 0, 1, 1, 0x000000C0);
     const u32 yellow = 0xE6D45AFF, white = 0xFFFFFFFF, grey = 0x9A9A9AFF;
     const float rowh = 18.5f, top = 72, bottom = 404;

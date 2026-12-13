@@ -31,6 +31,7 @@ static Sig sigs[] = {
     { "X_button.gsh", PK_A }, { "Tri_button.gsh", PK_B }, { "Cir_button.gsh", PK_X }, { "Squ_button.gsh", PK_Y },
     { "DPad_blank.gsh", PK_DPAD }, { "DPad_Up.gsh", PK_DUP }, { "DPad_Down.gsh", PK_DDOWN },
     { "DPad_Left.gsh", PK_DLEFT }, { "DPad_Right.gsh", PK_DRIGHT },
+    { "A_display.gsh", PK_A }, { "A_HL.gsh", PK_A }, { "B_display.gsh", PK_B }, { "B_HL.gsh", PK_B },   /* the mission journal (Next Page / Previous Page / Begin Level) */
     { "DPad_UpHL.gsh", PK_HUP }, { "DPad_DownHL.gsh", PK_HDOWN }, { "DPad_LeftHL.gsh", PK_HLEFT }, { "DPad_RightHL.gsh", PK_HRIGHT },
 };
 #define N_SIGS ((int)(sizeof sigs / sizeof sigs[0]))
@@ -341,23 +342,139 @@ static void draw_kind(const PromptInfo *pi, int kind)
     if (kind >= PK_DPAD) { pad_dpad(dir); return; }
     controller_button(pi, kind - PK_A);
 }
+static volatile int cv_lock;
+/* the PC settings key (F1, or the controller's View / Share / Minus) as a picture like the game's prompts: 64x64 RGBA.
+   *ver: the version it was drawn for (redraw when prompts_version() differs). menu.c draw_hint. */
+const u8 *prompts_hint_rgba(int *w, int *h, int *ver)
+{
+    static u8 out[S * S * 4];
+    PromptInfo pi = g_pi;
+    while (__sync_lock_test_and_set(&cv_lock, 1)) {}
+    memset(cv, 0, sizeof cv);
+    if (pi.style == PS_KEYS) keycap(32 - 29, 9, 32 + 29, 53, "F1", 22, 0);
+    else pill(pi.style == PS_SONY ? "SHARE" : pi.style == PS_NINTENDO ? "-" : pi.style == PS_GENERIC ? "SELECT" : "VIEW");
+    for (int i = 0; i < S * S; i++) {
+        float a = cv[i][3]; u8 *o = out + i * 4;
+        if (a > 0.0001f) { o[0] = (u8)(clampf(cv[i][0] / a) * 255 + 0.5f); o[1] = (u8)(clampf(cv[i][1] / a) * 255 + 0.5f); o[2] = (u8)(clampf(cv[i][2] / a) * 255 + 0.5f); }
+        else o[0] = o[1] = o[2] = 0;
+        o[3] = (u8)(clampf(a) * 255 + 0.5f);
+    }
+    __sync_lock_release(&cv_lock);
+    *w = S; *h = S; *ver = prompts_version();
+    return out;
+}
+static void render_kind(const PromptInfo *pi, int kind, u8 *out)
+{
+    while (__sync_lock_test_and_set(&cv_lock, 1)) {}     /* the canvas is shared with prompts_hint_rgba (another thread) */
+    draw_kind(pi, kind);
+    for (int i = 0; i < S * S; i++) {
+        float a = cv[i][3]; u8 *o = out + i * 4;
+        if (a > 0.0001f) { o[0] = (u8)(clampf(cv[i][0] / a) * 255 + 0.5f); o[1] = (u8)(clampf(cv[i][1] / a) * 255 + 0.5f); o[2] = (u8)(clampf(cv[i][2] / a) * 255 + 0.5f); }
+        else o[0] = o[1] = o[2] = 0;
+        o[3] = (u8)(clampf(a) * 255 + 0.5f);
+    }
+    __sync_lock_release(&cv_lock);
+}
 /* the picture for one kind of button in the style shown now: 64x64 RGBA (straight alpha) */
 const u8 *prompts_rgba(int kind, int *w, int *h)
 {
     static u8 out[PK_N][S * S * 4]; static int made[PK_N];
     int ver = prompts_version();
     if (kind <= 0 || kind >= PK_N) return NULL;
-    if (made[kind] != ver) {
-        PromptInfo pi = g_pi;
-        draw_kind(&pi, kind);
-        for (int i = 0; i < S * S; i++) {
-            float a = cv[i][3]; u8 *o = out[kind] + i * 4;
-            if (a > 0.0001f) { o[0] = (u8)(clampf(cv[i][0] / a) * 255 + 0.5f); o[1] = (u8)(clampf(cv[i][1] / a) * 255 + 0.5f); o[2] = (u8)(clampf(cv[i][2] / a) * 255 + 0.5f); }
-            else o[0] = o[1] = o[2] = 0;
-            o[3] = (u8)(clampf(a) * 255 + 0.5f);
-        }
-        made[kind] = ver;
-    }
+    if (made[kind] != ver) { PromptInfo pi = g_pi; render_kind(&pi, kind, out[kind]); made[kind] = ver; }
     *w = S; *h = S;
     return out[kind];
+}
+
+/* Split-screen multiplayer: each player's own style (the device that player joined with), for the pictures drawn in
+   that player's part of the screen (gx_render.c icon_player). */
+static PromptInfo g_ppi[4]; static volatile int g_pver[4] = { 1, 1, 1, 1 };
+void prompts_set_player(int p, const PromptInfo *pi)
+{
+    if (p < 0 || p > 3 || pi_same(pi, &g_ppi[p])) return;
+    g_ppi[p] = *pi; g_pver[p]++;
+}
+int prompts_pversion(int p)
+{
+#ifndef _WIN32
+    static int init; if (!init) { init = 1; const char *e = getenv("MOHF_PPROMPTS");   /* tests: "keys xbox ps nin" */
+        for (int k = 0; k < 4 && e; k++) { char t[8] = ""; int u = 0; if (sscanf(e, "%7s%n", t, &u) != 1) break; e += u;
+            PromptInfo pi; memset(&pi, 0, sizeof pi);
+            pi.style = !strcmp(t, "xbox") ? PS_XBOX : !strcmp(t, "ps") ? PS_SONY : !strcmp(t, "nin") ? PS_NINTENDO : !strcmp(t, "pad") ? PS_GENERIC : PS_KEYS;
+            for (int i = 0; i < 4; i++) pi.ph[i] = pi.style == PS_NINTENDO ? (int[]){ 2, 1, 4, 3 }[i] : i + 1;
+            snprintf(pi.key[0], sizeof pi.key[0], "Enter"); snprintf(pi.key[1], sizeof pi.key[1], "Esc"); snprintf(pi.key[2], sizeof pi.key[2], "C"); snprintf(pi.key[3], sizeof pi.key[3], "Space");
+            prompts_set_player(k, &pi); } }
+#endif
+    if (p < 0 || p > 3 || g_off) return 0;
+    return g_pver[p];
+}
+const u8 *prompts_rgba_p(int p, int kind, int *w, int *h)
+{
+    static u8 out[4][PK_N][S * S * 4]; static int made[4][PK_N];
+    if (p < 0 || p > 3 || kind <= 0 || kind >= PK_N) return NULL;
+    int ver = prompts_pversion(p); if (!ver) return NULL;
+    if (made[p][kind] != ver) { PromptInfo pi = g_ppi[p]; render_kind(&pi, kind, out[p][kind]); made[p][kind] = ver; }
+    *w = S; *h = S;
+    return out[p][kind];
+}
+
+/* the name of the button the game calls A, B, X or Y (i 0..3), in the style in use: for texts that name a button */
+int prompts_name(int i, char *out, int n)
+{
+    if (i < 0 || i > 3 || prompts_version() == 0) return 0;
+    PromptInfo pi; prompts_get(&pi);
+    if (pi.style == PS_KEYS) { snprintf(out, n, "%s", pi.key[i]); return 1; }
+    int ph = pi.ph[i];
+    if (ph >= PH_SOUTH && ph <= PH_NORTH) {
+        static const char *const xb[5] = { "", "A", "B", "X", "Y" }, *const so[5] = { "", "Cross", "Circle", "Square", "Triangle" },
+                          *const ni[5] = { "", "B", "A", "Y", "X" }, *const ge[5] = { "", "1", "2", "3", "4" };
+        const char *const *t = pi.style == PS_XBOX ? xb : pi.style == PS_SONY ? so : pi.style == PS_NINTENDO ? ni : ge;
+        snprintf(out, n, "%s%s", pi.style == PS_GENERIC ? "Button " : "", t[ph]);
+    } else snprintf(out, n, "%s", pi.pad[i]);
+    return 1;
+}
+
+/* ---------------- the mission journal ---------------- */
+/* The journal's pages (SHELL/<m>_bLog.viv, 640x448) have the GameCube A and B buttons drawn into the picture, at the
+   same place on every page: A (green) centred at 201.5,398 and B (red) at 372.5,397.5, about 32 pixels across. */
+static const float pg_c[2][2] = { { 201.5f, 398 }, { 372.5f, 397.5f } };
+static int pg_count(const u8 *px, int w, int k)
+{
+    int n = 0, x0 = (int)pg_c[k][0] - 15, y0 = (int)pg_c[k][1] - 15;
+    for (int y = y0; y < y0 + 31; y++) for (int x = x0; x < x0 + 31; x++) { const u8 *p = px + (y * w + x) * 4;
+        if (k == 0 ? (p[1] > 100 && p[2] > 100 && p[0] < 80) : (p[0] > 150 && p[1] < 70 && p[2] < 70)) n++; }
+    return n;
+}
+int prompts_page_match(const u8 *px, int w, int h)
+{
+    load();
+    if (g_off || w != 640 || h != 448) return 0;
+    return pg_count(px, w, 0) > 450 && pg_count(px, w, 1) > 380 ? PK_PAGE : 0;
+}
+void prompts_page_patch(u8 *px, int w, int h)
+{
+    if (w != 640 || h != 448) return;
+    for (int k = 0; k < 2; k++) {
+        int cx = (int)(pg_c[k][0] + 0.5f), cy = (int)(pg_c[k][1] + 0.5f), r = 18;
+        /* the old button: paper blended down each column, from the paper just above it to just below it (3-pixel
+           averages; text sits further up, and the button's label to its right) */
+        for (int x = cx - r; x <= cx + r; x++) {
+            float top[3] = { 0, 0, 0 }, bot[3] = { 0, 0, 0 };
+            for (int t = 1; t <= 3; t++) for (int c = 0; c < 3; c++) { top[c] += px[((cy - r - t) * w + x) * 4 + c] / 3.f; bot[c] += px[((cy + r + t) * w + x) * 4 + c] / 3.f; }
+            for (int y = cy - r; y <= cy + r; y++) { float f = (y - (cy - r)) / (2.f * r); u8 *o = px + (y * w + x) * 4;
+                for (int c = 0; c < 3; c++) o[c] = (u8)(top[c] * (1 - f) + bot[c] * f + 0.5f); }
+        }
+        int pw, ph; const u8 *pic = prompts_rgba(k == 0 ? PK_A : PK_B, &pw, &ph); if (!pic) continue;
+        const int D = 36;                                   /* the 64x64 picture at 36x36 (the old button's size), 2x2 samples a pixel */
+        for (int y = 0; y < D; y++) for (int x = 0; x < D; x++) {
+            float acc[4] = { 0, 0, 0, 0 };
+            for (int sy = 0; sy < 2; sy++) for (int sx = 0; sx < 2; sx++) {
+                int u = (int)((x + 0.25f + sx * 0.5f) * pw / D), v = (int)((y + 0.25f + sy * 0.5f) * ph / D);
+                const u8 *q = pic + (v * pw + u) * 4; float a = q[3] / 255.f;
+                acc[0] += q[0] * a; acc[1] += q[1] * a; acc[2] += q[2] * a; acc[3] += a; }
+            float a = acc[3] / 4; if (a <= 0.003f) continue;
+            u8 *o = px + ((cy - D / 2 + y) * w + (cx - 2 - D / 2 + x)) * 4;     /* 2 left: a wide key clear of its label */
+            for (int c = 0; c < 3; c++) o[c] = (u8)(o[c] * (1 - a) + acc[c] / 4 + 0.5f);
+        }
+    }
 }

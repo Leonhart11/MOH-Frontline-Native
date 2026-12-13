@@ -13,6 +13,7 @@
 // updated (missions) are uncapped; menus, movies and loading screens keep the original 60 Hz pacing.
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
@@ -52,7 +53,12 @@ static void init(void);
 void mohf_uncap_set_enabled(int on) { if (g_uncap < 0) init(); g_uncap = on ? 1 : 0; }
 /* the host: this PC can't keep up with uncapped here; the console's 60 Hz pacing for a while */
 void mohf_uncap_slow(double seconds) { g_slow_until = host_seconds() + seconds; }
-void mohf_uncap_set_cap(double fps) { if (fps > 0.0 && fps < 30.0) fps = 30.0; g_min_tb = fps > 0.0 ? (uint32_t)(40500000.0 / fps) : 0u; }
+/* the host: the PC keeps falling behind at the full rate; a lower cap (60) for a while before the console's own pacing */
+static uint32_t g_lim_tb; static double g_lim_until;
+void mohf_uncap_limit(double fps, double seconds) { g_lim_tb = fps > 0.0 ? (uint32_t)(40500000.0 / fps) : 0u; g_lim_until = host_seconds() + seconds; }
+int mohf_uncap_limited(void) { return g_lim_until > 0.0 && host_seconds() < g_lim_until; }
+static uint32_t cap_tb(void) { return (g_lim_tb > g_min_tb && mohf_uncap_limited()) ? g_lim_tb : g_min_tb; }
+void mohf_uncap_set_cap(double fps) { if (g_uncap < 0) init(); if (fps > 0.0 && fps < 30.0) fps = 30.0; g_min_tb = fps > 0.0 ? (uint32_t)(40500000.0 / fps) : 0u; }
 
 static void init(void)
 {
@@ -62,13 +68,21 @@ static void init(void)
     double cap = 0.0;
     const char *m = getenv("MOHF_MAX_FPS");
     if (m && m[0]) cap = atof(m);
+    int unlimited = cap < 0.0;          /* MOHF_MAX_FPS=-1: the F1 Frame Limit "Unlimited" */
+    if (unlimited) cap = 0.0;
+    double hz = 0.0;
 #ifdef _WIN32
-    if (cap <= 0.0) {
+    {
         DEVMODEW dm; ZeroMemory(&dm, sizeof(dm)); dm.dmSize = sizeof(dm);
-        if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
-            cap = (double)dm.dmDisplayFrequency;
+        if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) hz = (double)dm.dmDisplayFrequency;
+    }
+    if (cap <= 0.0 && !unlimited) {
+        cap = hz;
     }
 #endif
+    /* VSync for G-Sync / FreeSync screens (MOHF_VSYNC=2): a cap 3 under the refresh rate keeps the frame rate inside the
+       screen's variable range, so vsync never has to hold a frame back (no added delay) */
+    { const char *v = getenv("MOHF_VSYNC"); if (v && v[0] == '2' && hz > 33.0 && (cap <= 0.0 || cap > hz - 3.0)) cap = hz - 3.0; }
     if (cap > 0.0 && cap < 30.0) cap = 30.0;
     g_min_tb = cap > 0.0 ? (uint32_t)(40500000.0 / cap) : 0u;
 }
@@ -86,6 +100,10 @@ int mohf_uncap_enter(uint32_t lr)
 
 int mohf_uncap_active(void) { return g_active; }
 
+/* counts the uncapped frames (online play: one exchange of the players' inputs per frame) */
+static unsigned g_frame_no;
+unsigned mohf_uncap_frame_no(void) { return g_frame_no; }
+
 /* Uncapped mode switched on in the launcher (Dolphin shows frames as they are copied out), whether or not
  * this frame runs uncapped. */
 int mohf_uncap_enabled(void) { if (g_uncap < 0) init(); return g_uncap == 1; }
@@ -94,6 +112,16 @@ int mohf_uncap_enabled(void) { if (g_uncap < 0) init(); return g_uncap == 1; }
  * ticks to advance (animation counters, AI and multiplayer timers); with fractional steps that is always 0
  * and they freeze. They get this instead, which adds up to the same count per second as at 60 fps. */
 uint32_t mohf_uncap_ticks(void) { return g_ticks; }
+/* Game time this frame reached, in ticks, as an offset for counters that the game steps by whole ticks: whole ticks
+ * crossed + the fraction left - 1. A counter c stepped by mohf_uncap_ticks() then reads c + this as a smooth
+ * position (exactly c at 60 fps, where every frame is one whole tick). */
+double mohf_uncap_progress(void)
+{
+    static int log = -1; static unsigned n;           /* MOHF_ANIMLOG=1: a line every 200 stance blends read (debugging) */
+    if (log < 0) { const char *e = getenv("MOHF_ANIMLOG"); log = e && e[0] == '1'; }
+    if (log && (++n % 200) == 0) fprintf(stderr, "stance blend reads %u (ticks %u, fraction %.2f)\n", n, g_ticks, g_tick_acc);
+    return (double)g_ticks + g_tick_acc - 1.0;
+}
 
 /* Called from CPlayerObject::BeginUpdate. Only frames in which the player was updated are uncapped: the
  * front-end menus (their UI animation code) crashed with fractional steps. */
@@ -139,6 +167,7 @@ static double host_seconds(void)
 
 double mohf_uncap_dt(uint32_t tbl)
 {
+    g_frame_no++;
     if (g_emu) {
         double dt = g_have_dt ? (double)(uint32_t)(tbl - g_dt_tb) / TB_PER_TICK : 1.0;
         g_dt_tb = tbl; g_have_dt = 1;
@@ -175,7 +204,8 @@ int mohf_uncap_hold(uint32_t tbl)
 {
     if (!g_active) return 0;
     if (g_emu) {
-        if (g_min_tb && g_have_flip && (uint32_t)(tbl - g_flip_tb) < g_min_tb) return 1;
+        uint32_t cap = cap_tb();
+        if (cap && g_have_flip && (uint32_t)(tbl - g_flip_tb) < cap) return 1;
         g_flip_tb = tbl; g_have_flip = 1;
         return 0;
     }
@@ -184,6 +214,13 @@ int mohf_uncap_hold(uint32_t tbl)
     if (g_min_tb && g_have_flip && (now - last) < (double)g_min_tb / 40500000.0) { g_spins++; g_spun = 1; return 1; }
     last = now; g_have_flip = 1;
     return 0;
+}
+
+/* time base ticks until the frame cap lets the frame go (0: now, or no cap) */
+uint32_t mohf_uncap_left(uint32_t tbl)
+{
+    uint32_t cap = cap_tb(), t = tbl - g_flip_tb;
+    return g_active && g_emu && cap && g_have_flip && t < cap ? cap - t : 0;
 }
 
 /* Diagnostics for the "player floats into the sky" bug in uncapped mode. Called at the start of
@@ -199,7 +236,9 @@ void mohf_uncap_trace(double dt, float x, float y, float z, float vx, float vy, 
     static float last_z;
     static int have;
     static unsigned frame;
-    if (!g_uncap) return;
+    static int want = -1;                            /* only with logs on (MOHF_LOG=1) */
+    if (want < 0) { const char *e = getenv("MOHF_LOG"); want = e && e[0] == '1'; }
+    if (!want || !g_uncap) return;
     frame++;
     if (!f) { f = fopen("mohf_trace.log", "w"); if (!f) return; fprintf(f, "frame active dt x y z dz vx vy vz crouch flags916\n"); }
     float dz = have ? z - last_z : 0.0f;

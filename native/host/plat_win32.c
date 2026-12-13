@@ -12,7 +12,7 @@ extern int g_volume, g_volume_changed;
 #include <string.h>
 #include <math.h>
 
-static HWND g_wnd; static HDC g_dc; static HMODULE g_gl;
+static HWND g_wnd; static HDC g_dc; static HMODULE g_gl; static void *g_si;
 static int g_quit, g_w = 1280, g_h = 960;
 
 /* Fullscreen on a display whose refresh rate isn't a multiple of 60 (144 Hz, 165 Hz...): the game's 60 frames a second
@@ -26,7 +26,12 @@ static void refresh_lock(HWND w, int on)
     static int locked; static WCHAR dev[CCHDEVICENAME];
     if (!on) { if (locked) { ChangeDisplaySettingsExW(dev, NULL, NULL, 0, NULL); locked = 0; fprintf(stderr, "display: back to the desktop's refresh rate\n"); } return; }
     const char *e = getenv("MOHF_REFRESH"); if (e && atoi(e) == 0) return;
-    e = getenv("MOHF_UNCAP"); if (e && e[0] == '1') return;     /* uncapped: frames follow the screen's own rate */
+    e = getenv("MOHF_VSYNC"); if (e && e[0] == '2') return;     /* G-Sync / FreeSync: any rate is even */
+    e = getenv("MOHF_UNCAP");
+    if (e && e[0] == '1') {      /* Frame Limit: only 30, 60 and 120 divide a 120 Hz screen; higher limits use the screen's own rate */
+        const char *m = getenv("MOHF_MAX_FPS"); int lim = m ? atoi(m) : 0;
+        if (lim != 30 && lim != 60 && lim != 120) return;
+    }
     MONITORINFOEXW mi; memset(&mi, 0, sizeof mi); mi.cbSize = sizeof mi;
     if (!GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTOPRIMARY), (MONITORINFO *)&mi)) return;
     DEVMODEW cur; memset(&cur, 0, sizeof cur); cur.dmSize = sizeof cur;
@@ -55,6 +60,7 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     case WM_KEYDOWN:                                    /* - and = (or the numpad's - and +): master volume */
         input_window_msg(m, wp, lp);
+        { extern int menu_text_entry(void); if (menu_text_entry()) break; }    /* typing a code or address: no shortcuts (- is a letter there) */
         if (wp == VK_OEM_MINUS || wp == VK_SUBTRACT) { g_volume -= 10; if (g_volume < 0) g_volume = 0; g_volume_changed = 1; }
         if (wp == VK_F9) { extern int g_shots; if (g_shots <= 0) g_shots = 12; }
         if (wp == VK_F1) { extern int g_menu_toggle; g_menu_toggle = 1; }      /* the PC settings screen */
@@ -62,6 +68,14 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         if (wp == VK_F6) { extern int g_state_req; g_state_req = 3; }                                      /* next slot */
         if (wp == VK_OEM_PLUS || wp == VK_ADD) { g_volume += 10; if (g_volume > 100) g_volume = 100; g_volume_changed = 1; }
         break;
+    case WM_CHAR: { extern void menu_char(int); extern int menu_text_entry(void);
+        if (!menu_text_entry()) break;
+        if (wp == 22) {                                 /* Ctrl+V: the clipboard's text */
+            if (OpenClipboard(w)) { HANDLE h = GetClipboardData(CF_TEXT); const char *s = h ? GlobalLock(h) : NULL;
+                if (s) { for (int i = 0; i < 48 && s[i]; i++) if (s[i] > 32 && s[i] != '<') menu_char(s[i]); GlobalUnlock(h); }
+                CloseClipboard(); }
+        } else if (!(lp & (1 << 30)) || wp == 8) menu_char((int)wp);   /* (held keys don't repeat, Backspace does) */
+        return 0; }
     case WM_MOUSEWHEEL: input_window_msg(m, wp, lp); return 0;
     case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN: case WM_DEVICECHANGE:
         input_window_msg(m, wp, lp); break;
@@ -87,6 +101,14 @@ static void *getproc(const char *n)
 }
 
 static HGLRC g_ctx;
+extern const char *plat_winpos;                       /* -winpos */
+void plat_where(char *o, int n)
+{
+    RECT q; GetWindowRect(g_wnd, &q); LONG st = GetWindowLongW(g_wnd, GWL_STYLE); int fs = !(st & WS_OVERLAPPEDWINDOW), mx = IsZoomed(g_wnd);
+    if (mx && !fs) { WINDOWPLACEMENT p = { sizeof p }; GetWindowPlacement(g_wnd, &p); q = p.rcNormalPosition; }
+    if (fs) { q.right = q.left + 1296; q.bottom = q.top + 999; }   /* (what Alt+Enter goes back to) */
+    snprintf(o, (size_t)n, "%ld %ld %ld %ld %d %d", q.left, q.top, q.right, q.bottom, mx, fs);
+}
 typedef HGLRC (WINAPI *CreateCtxARB)(HDC, HGLRC, const int *);
 typedef BOOL (WINAPI *SwapInterval)(int);
 void *(*plat_init(int w, int h, int headless))(const char *)
@@ -98,8 +120,12 @@ void *(*plat_init(int w, int h, int headless))(const char *)
     wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512)); wc.lpszClassName = L"MOHFNative";
     RegisterClassW(&wc);
     RECT r = { 0, 0, w, h }; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-    g_wnd = CreateWindowW(L"MOHFNative", L"Medal of Honor: Frontline (native)", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+    g_wnd = CreateWindowW(L"MOHFNative", L"Medal of Honor: Frontline", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                           CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
+    if (plat_winpos) {                              /* an online match's window goes where the menu's was (plat_where) */
+        RECT q; int mx = 0, fs = 0; if (sscanf(plat_winpos, "%ld %ld %ld %ld %d %d", &q.left, &q.top, &q.right, &q.bottom, &mx, &fs) == 6) {
+            SetWindowPos(g_wnd, NULL, q.left, q.top, q.right - q.left, q.bottom - q.top, SWP_NOZORDER);
+            if (fs) SendMessageW(g_wnd, WM_SYSKEYDOWN, VK_RETURN, 1 << 29); else if (mx) ShowWindow(g_wnd, SW_MAXIMIZE); } }
     g_dc = GetDC(g_wnd);
     PIXELFORMATDESCRIPTOR pfd = { sizeof pfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
     pfd.cDepthBits = 24; pfd.cStencilBits = 8;
@@ -111,7 +137,8 @@ void *(*plat_init(int w, int h, int headless))(const char *)
     if (!ctx) { MessageBoxW(g_wnd, L"OpenGL 3.3 is not available.", L"MOHF native", MB_ICONERROR); return NULL; }
     wglMakeCurrent(g_dc, ctx); wglDeleteContext(tmp); g_ctx = ctx;
     SwapInterval si = (SwapInterval)wglGetProcAddress("wglSwapIntervalEXT");
-    if (si) si(0);                                  /* the host paces frames itself */
+    if (si) si(0);                                  /* the host paces frames itself (VSync: plat_vsync_apply) */
+    g_si = (void *)si;
     { DEVMODEW dm; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
       if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm)) fprintf(stderr, "display: %lux%lu at %lu Hz\n", dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency); }
     g_gl = LoadLibraryW(L"opengl32.dll");
@@ -132,17 +159,54 @@ void plat_pad(uint32_t *hi, uint32_t *lo)
     extern int host_in_gameplay(void);
     input_pad(hi, lo, host_in_gameplay());
 }
+int plat_kbm_port(void) { extern int input_kbm_port(void); return input_kbm_port(); }
+int plat_pad_extra(void) { extern int input_pad_extra(void); return input_pad_extra(); }
+void plat_pad_port(int port, uint32_t *hi, uint32_t *lo) { extern void input_pad_port(int, uint32_t *, uint32_t *); input_pad_port(port, hi, lo); }
 
 void plat_present(void) { SwapBuffers(g_dc); }
+/* VSync (F1 screen / launcher.ini VSync=): 0 off (the host paces frames; may tear in fullscreen), 1 on, 2 on for G-Sync /
+   FreeSync screens (with the uncapped frame cap a little under the refresh rate, mohf_frame.c, so the screen's variable
+   rate does the pacing without vsync's added delay). Applied by the thread that owns the GL context, at its next swap. */
+volatile int plat_vsync_want;
+void plat_vsync_apply(void)
+{
+    static int have = -1;
+    int w = plat_vsync_want ? 1 : 0;
+    if (w == have || !g_si) return;
+    have = w; ((SwapInterval)g_si)(w);
+    fprintf(stderr, "display: vsync %s\n", w ? "on" : "off");
+}
+int plat_refresh_hz(void)
+{
+    DEVMODEW dm; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
+    return EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1 ? (int)dm.dmDisplayFrequency : 60;
+}
 void plat_gl_release(void) { wglMakeCurrent(NULL, NULL); }
 void plat_gl_acquire(void) { wglMakeCurrent(g_dc, g_ctx); }
 void plat_set_title(const char *t) { SetWindowTextA(g_wnd, t); }
 void plat_window_size(int *w, int *h) { *w = g_w; *h = g_h; }
 double plat_time(void) { static LARGE_INTEGER f; LARGE_INTEGER c; if (!f.QuadPart) QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return (double)c.QuadPart / f.QuadPart; }
+/* sleep most of it, then wait out the rest exactly, so frames are evenly spaced. A high-resolution waitable timer
+   (Windows 10 1803 and later; one per thread) wakes within about half a millisecond, so only the last ~0.8 ms is spent
+   spinning; with Sleep() (1 ms ticks, often late) the last 2 ms were, on the game thread and the render thread every
+   frame: a whole core's worth of waiting at high frame rates, taken from the GX thread on 2- and 4-core PCs.
+   MOHF_HRTIMER=0: the old Sleep() and 2 ms spin. */
+typedef HANDLE (WINAPI *CreateWTEx)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+static int hrt_on = -1;
 void plat_sleep(double s)
-{   /* sleep most of it, then wait out the rest exactly, so frames are evenly spaced */
+{
     double end = plat_time() + s;
-    if (s > 0.003) Sleep((DWORD)((s - 0.002) * 1000));
+    if (hrt_on < 0) { const char *e = getenv("MOHF_HRTIMER"); hrt_on = !(e && e[0] == '0'); }
+    static _Thread_local HANDLE tm; static _Thread_local int tried;
+    if (hrt_on && !tried) {
+        tried = 1;
+        CreateWTEx f = (CreateWTEx)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CreateWaitableTimerExW");
+        if (f) tm = f(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, 0x1F0003 /* TIMER_ALL_ACCESS */);
+    }
+    if (tm) {
+        if (s > 0.0012) { LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((s - 0.0008) * 1e7);
+                          if (SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(tm, 100); }
+    } else if (s > 0.003) Sleep((DWORD)((s - 0.002) * 1000));
     while (plat_time() < end) YieldProcessor();
 }
 /* audio: waveOut at 32 kHz with a small queue of buffers */

@@ -8,6 +8,7 @@ int g_gxr_on;
 #include <stdlib.h>
 
 static u32 cp_vcd_lo, cp_vcd_hi, cp_vat[8][3];
+static u32 cp_xbase[4], cp_xstride[4];    /* CP arrays 12..15: where indexed matrix loads read (xf_indexed) */
 static u8 *buf; static u32 len, cap, need, want;
 double gx_t_parse; int gx_timing; double plat_time(void);
 static u64 n_draws, n_verts, n_bp, n_xf, n_cp, n_dl, n_copies, n_bad;
@@ -57,6 +58,8 @@ static void cp_reg(u8 r, u32 v)
     else if (r >= 0x70 && r < 0x78) cp_vat[r & 7][0] = v;
     else if (r >= 0x80 && r < 0x88) cp_vat[r & 7][1] = v;
     else if (r >= 0x90 && r < 0x98) cp_vat[r & 7][2] = v;
+    else if (r >= 0xAC && r < 0xB0) cp_xbase[r & 3] = v;
+    else if (r >= 0xBC && r < 0xC0) cp_xstride[r & 3] = v & 0xFF;
 }
 static void bp_reg(u32 v)
 {
@@ -69,6 +72,19 @@ static void bp_reg(u32 v)
     else if (r == 0x52) n_copies++;
 }
 
+/* an indexed matrix load (the game's bone and object matrices): the GX thread decodes later, while the game already
+   writes the next frame's matrices, so read the words now, as the real GPU did before the CPU went on (gxthread.c) */
+int gxt_xf_snap_on(void); void gxt_xf_snap(int, u32, u32, const u8 *);
+void gxt_xf_indexed(int, u32); void gxt_xf_indexed_data(int, u32, const u8 *);
+static void xf_indexed(int array, u32 v, CPUState *c)
+{
+    if (!gxt_xf_snap_on()) { if (!g_raw) gxt_xf_indexed(array, v); return; }
+    u32 addr = cp_xbase[array] + (v >> 16) * cp_xstride[array], n = ((v >> 12) & 0xF) + 1;
+    const u8 *m = get_ram_ptr(c, (addr & 0x01FFFFFFu) | 0x80000000u, n * 4, NULL);
+    if (g_raw) gxt_xf_snap(array, v, addr, m);
+    else if (m) gxt_xf_indexed_data(array, v, m);
+    else gxt_xf_indexed(array, v);
+}
 /* parse one command at p (n bytes available); returns its length, 0 if incomplete */
 static u32 parse(const u8 *p, u32 n, CPUState *c, int depth);
 static void run_dl(u32 addr, u32 size, CPUState *c, int depth)
@@ -86,7 +102,7 @@ static u32 parse(const u8 *p, u32 n, CPUState *c, int depth)
     if (op == 0x08) { if (n < 6) return 0; cp_reg(p[1], rd32(p + 2)); return 6; }
     if (op == 0x10) { if (n < 5) return 0; u32 h = rd32(p + 1); u32 cnt = ((h >> 16) & 0xF) + 1; if (n < 5 + 4 * cnt) return 0; n_xf++;
         if (g_gxr_on && !g_raw) { extern void gxt_xf(u32, u32, const u8 *); gxt_xf(h & 0xFFFF, cnt, p + 5); } return 5 + 4 * cnt; }
-    if (op == 0x20 || op == 0x28 || op == 0x30 || op == 0x38) { if (n < 5) return 0; if (g_gxr_on && !g_raw) { extern void gxt_xf_indexed(int, u32); gxt_xf_indexed((op - 0x20) >> 3, rd32(p + 1)); } return 5; }
+    if (op == 0x20 || op == 0x28 || op == 0x30 || op == 0x38) { if (n < 5) return 0; if (g_gxr_on) xf_indexed((op - 0x20) >> 3, rd32(p + 1), c); return 5; }
     if (op == 0x40) { if (n < 9) return 0; run_dl(rd32(p + 1), rd32(p + 5), c, depth); return 9; }
     if (op == 0x61) { if (n < 5) return 0; bp_reg(rd32(p + 1)); return 5; }
     if (op >= 0x80 && op < 0xC0) {
@@ -141,5 +157,7 @@ void gx_report(FILE *f)
     fprintf(f, "%llu draws, %llu vertices, %llu BP, %llu XF, %llu CP, %llu display lists, %llu copies, %llu bad bytes\n",
             (unsigned long long)n_draws, (unsigned long long)n_verts, (unsigned long long)n_bp, (unsigned long long)n_xf,
             (unsigned long long)n_cp, (unsigned long long)n_dl, (unsigned long long)n_copies, (unsigned long long)n_bad);
+    { extern void gxt_xf_snap_stats(uint64_t *, uint64_t *, uint64_t *); uint64_t h, m, ch; gxt_xf_snap_stats(&h, &m, &ch);
+      if (h || m) fprintf(f, "matrix loads read at send: %llu (RAM had changed by decode time: %llu), read late: %llu\n", (unsigned long long)h, (unsigned long long)ch, (unsigned long long)m); }
     (void)last_draws; (void)last_frame;
 }

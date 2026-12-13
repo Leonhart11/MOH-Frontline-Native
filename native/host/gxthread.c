@@ -29,7 +29,7 @@ double plat_time(void);
 void gxt_present_job(int ww, int wh, int skip, u32 xfb, double at, const char *shot);   /* main.c: shows a frame (runs here) */
 int glq_active(void);
 
-enum { R_WRAP = 1, R_CP, R_BP, R_XF, R_XFI, R_DRAW, R_DRAWP, R_COMMIT, R_PRESENT, R_RAW, R_RAWSET };
+enum { R_WRAP = 1, R_CP, R_BP, R_XF, R_XFI, R_DRAW, R_DRAWP, R_COMMIT, R_PRESENT, R_RAW, R_RAWSET, R_XFD };
 typedef struct { uint32_t type, len, a, b; } Rec;              /* followed by len bytes */
 #define QSZ ((size_t)32 << 20)
 static uint8_t *q;
@@ -92,6 +92,66 @@ void gxt_flush(void) { if (g_on == 1) publish(); }
 const u8 *gxr_ramp(u32 a, u32 n);
 static u8 *rb; static u32 rb_len, rb_cap, rb_need, rb_want;
 static u32 be32(const u8 *p) { return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
+/* Indexed matrix loads (LOAD_INDX_A..D: the game's bone and object matrices, GXLoadPosMtxIndx) read their words from
+   RAM. The real GPU reads them while the CPU waits for draw done; this thread decodes a frame while the game thread
+   already computes the next one and writes the next poses into the same arrays, so skinned soldiers were drawn with
+   bones from a later frame than their helmets and hats (which are loaded as immediate matrices): hats floated above
+   heads or heads poked through them. The game thread now reads the words when it frames the command (gxfifo.c) and
+   hands them over here in order: a side ring of [array | n << 8, v, address, words...]. MOHF_XFSNAP=0 = the old reads. */
+#define SR_WORDS ((size_t)1 << 20)
+static uint32_t *sr;
+static _Alignas(64) _Atomic size_t sr_w; static size_t sr_wl;     /* game thread */
+static _Alignas(64) _Atomic size_t sr_r; static size_t sr_rl;     /* GX thread */
+static _Alignas(64) uint64_t sr_hit, sr_miss, sr_changed;
+static int g_snap = -1;
+int gxt_xf_snap_on(void)
+{
+    if (g_snap < 0) { const char *e = getenv("MOHF_XFSNAP"); g_snap = !(e && e[0] == '0'); }
+    return g_snap;
+}
+/* game thread, raw mode: the words of an indexed load as RAM holds them now (p NULL: not in RAM) */
+void gxt_xf_snap(int array, u32 v, u32 addr, const u8 *p)
+{
+    u32 n = ((v >> 12) & 0xF) + 1;
+    size_t need = 3 + n;
+    if (!sr) { sr = malloc(SR_WORDS * 4); if (!sr) { g_snap = 0; return; } }
+    for (int spins = 0; sr_wl + need - atomic_load_explicit(&sr_r, memory_order_acquire) > SR_WORDS; spins++) {
+        publish();                                       /* the commands these words belong to are queued: let the worker run them */
+        if (spins > 64) yield_();
+    }
+    size_t w = sr_wl;
+    sr[w++ & (SR_WORDS - 1)] = (u32)array | (p ? 0u : 0x80u) | n << 8;
+    sr[w++ & (SR_WORDS - 1)] = v;
+    sr[w++ & (SR_WORDS - 1)] = addr;
+    for (u32 i = 0; i < n; i++) { u32 x = 0; if (p) memcpy(&x, p + 4 * i, 4); sr[w++ & (SR_WORDS - 1)] = x; }
+    sr_wl = w;
+    atomic_store_explicit(&sr_w, w, memory_order_release);   /* before the queue is published (gxt_flush) */
+}
+/* GX thread: an indexed load met while decoding raw bytes; take its words from the ring */
+static void xfi_raw(int array, u32 v)
+{
+    if (g_snap != 1 || !sr) { gxr_xf_indexed(array, v); return; }
+    u32 addr = gxr_xf_indexed_addr(array, v), n = ((v >> 12) & 0xF) + 1;
+    size_t w = atomic_load_explicit(&sr_w, memory_order_acquire), r = sr_rl;
+    /* normally the first entry is this command; look a few further in case a display list changed between the two reads */
+    for (int k = 0; k < 8 && r < w; k++) {
+        u32 h = sr[r & (SR_WORDS - 1)], en = (h >> 8) & 0xFF;
+        if ((h & 3) == (u32)array && en == n && sr[(r + 1) & (SR_WORDS - 1)] == v && sr[(r + 2) & (SR_WORDS - 1)] == addr) {
+            u8 d[64];
+            for (u32 i = 0; i < n; i++) { u32 x = sr[(r + 3 + i) & (SR_WORDS - 1)]; memcpy(d + 4 * i, &x, 4); }
+            sr_rl = r + 3 + en;
+            atomic_store_explicit(&sr_r, sr_rl, memory_order_release);
+            if (h & 0x80) { gxr_xf_indexed(array, v); sr_miss++; return; }
+            { const u8 *m = gxr_ramp(addr, n * 4); if (m && memcmp(m, d, n * 4)) sr_changed++; }   /* RAM moved on since: the case this fixes */
+            gxr_xf_indexed_data(array, v, d); sr_hit++;
+            return;
+        }
+        r += 3 + en;
+    }
+    sr_miss++;
+    gxr_xf_indexed(array, v);
+}
+void gxt_xf_snap_stats(uint64_t *hit, uint64_t *miss, uint64_t *changed) { *hit = sr_hit; *miss = sr_miss; *changed = sr_changed; }
 static u32 rcmd(const u8 *p, u32 n, int depth);
 static void rdl(u32 addr, u32 size, int depth)
 {
@@ -106,7 +166,7 @@ static u32 rcmd(const u8 *p, u32 n, int depth)
     if (op == 0x00 || op == 0x48 || op == 0x44) return 1;
     if (op == 0x08) { if (n < 6) return 0; gxr_cp(p[1], be32(p + 2)); return 6; }
     if (op == 0x10) { if (n < 5) return 0; u32 h = be32(p + 1), cnt = ((h >> 16) & 0xF) + 1; if (n < 5 + 4 * cnt) return 0; gxr_xf(h & 0xFFFF, cnt, p + 5); return 5 + 4 * cnt; }
-    if (op == 0x20 || op == 0x28 || op == 0x30 || op == 0x38) { if (n < 5) return 0; gxr_xf_indexed((op - 0x20) >> 3, be32(p + 1)); return 5; }
+    if (op == 0x20 || op == 0x28 || op == 0x30 || op == 0x38) { if (n < 5) return 0; xfi_raw((op - 0x20) >> 3, be32(p + 1)); return 5; }
     if (op == 0x40) { if (n < 9) return 0; rdl(be32(p + 1), be32(p + 5), depth); return 9; }
     if (op == 0x61) { if (n < 5) return 0; gxr_bp(be32(p + 1)); return 5; }
     if (op >= 0x80 && op < 0xC0) {
@@ -140,7 +200,8 @@ static void run(const Rec *r)
     case R_DRAWP: { const u8 *p; memcpy(&p, d, sizeof p); gxr_draw((u8)r->a, r->b, p); break; }
     case R_COMMIT: gxr_commit(r->a); break;
     case R_RAW: raw_bytes(d, r->len); break;
-    case R_RAWSET: rb_len = rb_need = rb_want = 0; raw_bytes(d, r->len); break;
+    case R_RAWSET: rb_len = rb_need = rb_want = 0; if (sr) { sr_rl = ((size_t)r->a << 32 | r->b); atomic_store_explicit(&sr_r, sr_rl, memory_order_release); } raw_bytes(d, r->len); break;
+    case R_XFD: gxr_xf_indexed_data((int)(r->a & 3), r->b, d); break;
     case R_PRESENT: { double at; memcpy(&at, d, 8); gxt_present_job((int)(r->a & 0xFFFF), (int)((r->a >> 16) & 0x7FFF), (int)(r->a >> 31), r->b, at, r->len > 8 ? (const char *)d + 8 : NULL); break; }
     }
 }
@@ -249,7 +310,7 @@ void gxt_raw(const u8 *p, u32 n)
     push(R_RAW, 0, 0, p, n);
 }
 /* after a save state is loaded: the bytes of a command still arriving */
-void gxt_raw_set(const u8 *p, u32 n) { if (g_raw == 1) { push(R_RAWSET, 0, 0, p, n); publish(); } }
+void gxt_raw_set(const u8 *p, u32 n) { if (g_raw == 1) { push(R_RAWSET, (u32)((uint64_t)sr_wl >> 32), (u32)sr_wl, p, n); publish(); } }
 /* raw mode: what gxt_bp does on the game thread, without passing the register on (it is in the raw bytes) */
 void gxt_bp_sync(u32 v)
 {
@@ -264,6 +325,12 @@ void gxt_bp_sync(u32 v)
 }
 void gxt_xf(u32 addr, u32 n, const u8 *w) { if (gxt_on()) push(R_XF, addr, n, w, 4 * n); else gxr_xf(addr, n, w); }
 void gxt_xf_indexed(int array, u32 v) { if (gxt_on()) push(R_XFI, (u32)array, v, NULL, 0); else gxr_xf_indexed(array, v); }
+/* not raw mode: an indexed load with its words read now (see the side ring above) */
+void gxt_xf_indexed_data(int array, u32 v, const u8 *p)
+{
+    u32 n = ((v >> 12) & 0xF) + 1;
+    if (gxt_on()) push(R_XFD, (u32)array, v, p, 4 * n); else gxr_xf_indexed_data(array, v, p);
+}
 void gxt_draw(u8 op, u32 cnt, const u8 *p, u32 bytes, int in_ram)
 {
     if (!gxt_on()) { gxr_draw(op, cnt, p); return; }
