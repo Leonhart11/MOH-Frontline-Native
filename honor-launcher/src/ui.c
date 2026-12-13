@@ -9,7 +9,7 @@ void game_set_install(Game *g, const char *folder);
 
 /* ---- theme ---- */
 static const Color C_BG = HEX(0x14130f, 255), C_PANEL = HEX(0x1b1a15, 255), C_LINE = HEX(0x2c2a22, 255), C_KHAKI = HEX(0xc9b88a, 255),
-                   C_PAPER = HEX(0xe8dcc0, 255), C_DIM = HEX(0x8b836c, 255), C_TEXT2 = HEX(0xd9cfb6, 255), C_OK = HEX(0x9fbf72, 255), C_WARN = HEX(0xc9a03a, 255);
+                   C_PAPER = HEX(0xe8dcc0, 255), C_DIM = HEX(0xbab095, 255), C_TEXT2 = HEX(0xe8e0cb, 255), C_OK = HEX(0x9fbf72, 255), C_WARN = HEX(0xc9a03a, 255);
 static Color acc, acc2, accd;   /* current game's accent (defaults: field orange) */
 
 enum { P_PLAY, P_GRAPHICS, P_AUDIO, P_CONTROLS, P_MUSIC, P_SAVES, P_SETUP, P_FILES, P_LAUNCHER, P_LOG, P_COUNT };
@@ -36,9 +36,15 @@ static void RV(float x, float y, float w, float h, float r, Color a, Color b) { 
 static void RH(float x, float y, float w, float h, float r, Color a, Color b) { gfx_rect_hgrad(C, X(x), X(y), X(w), X(h), X(r), a, b); }
 static void FR(float x, float y, float w, float h, float r, float t, Color c) { gfx_frame(C, X(x), X(y), X(w), X(h), X(r), X(t) < 1 ? 1 : X(t), c); }
 static void SH(float x, float y, float w, float h, float r, float b, Color c) { gfx_shadow(C, X(x), X(y), X(w), X(h), X(r), X(b), c); }
-static float T(int f, float px, float sp, float x, float y, Color c, const char *s) { return text_draw(C, f, X(px), X(sp), X(x), X(y), c, s) / S; }
-static float TW(int f, float px, float sp, const char *s) { return text_width(f, X(px), X(sp), s) / S; }
-static float TWRAP(int f, float px, float lh, float x, float y, float w, Color c, const char *s) { return text_wrap(C, f, X(px), X(lh), X(x), X(y), X(w), c, s, 1) / S; }
+/* Text size (Launcher page): everything under 19 is drawn larger than the layout says, the smallest the most (a 12 becomes
+ * 12, 15, 16.5 or 18), and moved up a little so it keeps its middle. */
+static const char *const n_text[] = { "Small", "Medium", "Large", "Extra large" };
+static float g_grow = .43f;
+static void text_size_load(void) { static const float k[] = { 0, .43f, .64f, .85f }; int v = ini_geti(g_cfg, "Launcher", "TextSize", 1); g_grow = k[v < 0 ? 0 : v > 3 ? 3 : v]; }
+static float rd(float px) { return px < 19 ? px + (19 - px) * g_grow : px; }
+static float T(int f, float px, float sp, float x, float y, Color c, const char *s) { y -= (rd(px) - px) * .6f; px = rd(px); return text_draw(C, f, X(px), X(sp), X(x), X(y), c, s) / S; }
+static float TW(int f, float px, float sp, const char *s) { px = rd(px); return text_width(f, X(px), X(sp), s) / S; }
+static float TWRAP(int f, float px, float lh, float x, float y, float w, Color c, const char *s) { y -= (rd(px) - px) * .6f; lh += (rd(px) - px) * .8f; px = rd(px); return text_wrap(C, f, X(px), X(lh), X(x), X(y), X(w), c, s, 1) / S; }
 static Color alpha(Color c, int a) { return (c & 0x00FFFFFF) | ((uint32_t)a << 24); }
 static int inside(float x, float y, float w, float h) { return mx >= x && mx < x + w && my >= y && my < y + h; }
 
@@ -66,7 +72,7 @@ static void chip(float *x, float y, const char *label, Color dot) {
     *x += w + 10;
 }
 
-static void eyebrow(float x, float y, const char *s) { T(F_MONO, 12, 3, x, y, alpha(C_KHAKI, 210), s); }
+static void eyebrow(float x, float y, const char *s) { T(F_MONO, 12, 2, x, y, C_KHAKI, s); }
 
 /* settings rows */
 typedef struct { const char *label, *help, *sec, *key; int kind, def, lo, hi, step; const char *const *names; const int *vals; } Setting;   /* vals: what S_CHOICE writes (else lo + i) */
@@ -77,6 +83,7 @@ static char *game_ini(Game *g, char *out) { snprintf(out, PATHMAX + 64, "%s/%s",
 static float setting_row(int id, float x, float y, float w, const Setting *s, Game *g) {
     char ini[PATHMAX + 64]; game_ini(g, ini);
     if (s->sec && !strcmp(s->sec, "Settings")) snprintf(ini, sizeof ini, "%s/user/Config/GFX.ini", g->install);   /* where the game keeps the aspect ratio */
+    if (s->sec && !strcmp(s->sec, "Launcher") && !strcmp(s->key, "TextSize")) snprintf(ini, sizeof ini, "%s", g_cfg);   /* the launcher's own */
     if (s->kind == S_HEAD) { eyebrow(x, y + 18, s->label); return 46; }
     int v = ini_geti(ini, s->sec, s->key, s->def);
     float h = s->help ? 66 : 54;
@@ -297,12 +304,12 @@ static void play_page(void) {
         R(x, by, 150, 96, 4, HEX(0x1b1a15, 220));
         if (s->art_tile.w) { gfx_image_cover(C, &s->art_tile, X(x), X(by), X(150), X(96), .55f); RV(x, by, 150, 96, 4, HEX(0x14130f, 120), HEX(0x14130f, 220)); }
         FR(x, by, 150, 96, 4, on ? 1.5f : 1, on ? s->accent : hov ? HEX(0x55503f, 255) : HEX(0x3a362a, 255));
-        Color tc = s->playable ? C_PAPER : alpha(C_PAPER, 130);
+        Color tc = s->playable ? C_PAPER : alpha(C_PAPER, 200);
         T(F_SEMI, 14.5f, 0, x + 13, by + 12, tc, s->title);
-        char py[48]; snprintf(py, sizeof py, "%s · %s", s->platform, s->year); T(F_REG, 12, 0, x + 13, by + 33, alpha(HEX(0xb4aa8f, 255), s->playable ? 255 : 130), py);
+        char py[48]; snprintf(py, sizeof py, "%s · %s", s->platform, s->year); T(F_REG, 12, 0, x + 13, by + 33, alpha(HEX(0xcfc5aa, 255), s->playable ? 255 : 190), py);
         const char *st = s->state == G_READY ? "INSTALLED" : s->state == G_PLANNED ? "PLANNED" : "SET FOLDER";
         if (s->state == G_READY) gfx_circle(C, X(x + 16), X(by + 78.5f), X(3), C_OK);
-        T(F_MONO, 10, 1.5f, x + 13 + (s->state == G_READY ? 10 : 0), by + 72, s->state == G_READY ? C_OK : s->state == G_PLANNED ? alpha(C_DIM, 160) : C_WARN, st);
+        T(F_MONO, 10, 1.5f, x + 13 + (s->state == G_READY ? 10 : 0), by + 72, s->state == G_READY ? C_OK : s->state == G_PLANNED ? alpha(C_DIM, 210) : C_WARN, st);
         if (hov && mclick) ui_select_game(i);
     }
     /* actions */
@@ -322,7 +329,7 @@ static void files_page(void) {
     for (int i = 0; i < g_ngames; i++) {
         Game *s = &g_games[i]; float h = 92;
         R(x, yy, w, h, 4, HEX(0x1b1a15, 230)); FR(x, yy, w, h, 4, 1, i == g_sel ? alpha(s->accent, 200) : HEX(0x3a362a, 255));
-        T(F_SEMI, 17, 0, x + 22, yy + 16, s->playable ? C_PAPER : alpha(C_PAPER, 130), s->title);
+        T(F_SEMI, 17, 0, x + 22, yy + 16, s->playable ? C_PAPER : alpha(C_PAPER, 200), s->title);
         const char *path = s->state == G_PLANNED ? "Not supported yet" : s->install[0] ? s->install : "No folder chosen";
         T(F_MONO, 12.5f, 0, x + 22, yy + 48, s->state == G_READY ? C_TEXT2 : C_DIM, path);
         if (s->playable) {
@@ -339,7 +346,7 @@ static void files_page(void) {
 }
 
 /* ---- setup: the game built on this PC from the player's own disc (native/setup_native.ps1 in the release) ---- */
-static struct { int on, pct, code, done; char msg[256], err[400]; } su;
+static struct { int on, pct, code, done; char msg[256], left[64], err[400]; } su;
 static int setup_have(void) { char p[PATHMAX + 64]; snprintf(p, sizeof p, "%s/native/setup_native.ps1", g_root); return plat_exists(p); }
 static void read_line(const char *dir, const char *rel, char *out, int cap) {
     char p[PATHMAX + 64]; snprintf(p, sizeof p, "%s/%s", dir, rel); out[0] = 0;
@@ -363,7 +370,8 @@ static void setup_dir(Game *g, char *out, int cap) {
 static void setup_line(const char *l) {
     int p; if (!l[0]) return;
     if (!strncmp(l, "error:", 6)) { if (!su.err[0]) snprintf(su.err, sizeof su.err, "%s", l + 7); return; }
-    if (l[0] == '[' && sscanf(l + 1, "%d%%", &p) == 1) { const char *b = strchr(l, ']'); su.pct = p < 0 ? 0 : p > 100 ? 100 : p; if (b && b[1]) snprintf(su.msg, sizeof su.msg, "%s", b + 2); }
+    if (l[0] == '[' && sscanf(l + 1, "%d%%", &p) == 1) { const char *b = strchr(l, ']'); su.pct = p < 0 ? 0 : p > 100 ? 100 : p; if (b && b[1]) snprintf(su.msg, sizeof su.msg, "%s", b + 2);
+        char *e = strstr(su.msg, " | "); su.left[0] = 0; if (e) { snprintf(su.left, sizeof su.left, "%s", e + 3); *e = 0; } }      /* the time left */
 }
 static void setup_start(Game *g, const char *disc, const char *dir) {
     char cmd[PATHMAX * 4], err[256], root[PATHMAX]; snprintf(root, sizeof root, "%s", g_root);
@@ -394,7 +402,7 @@ static void setup_page(void) {
     Game *g = &g_games[0]; float x = 276, y = 44, w = LW - 276 - 56; char disc[PATHMAX], dir[PATHMAX], v0[64], v1[64];
     eyebrow(x, y, "FRONTLINE  ·  SETUP"); T(F_BOLD, 40, 0, x, y + 22, C_PAPER, "Set up the game");
     if (!setup_have()) { TWRAP(F_REG, 16, 26, x, y + 78, 800, C_TEXT2, "This copy of the launcher came without the setup files (the native and kit folders). Unpack the whole release, or choose a game folder that is already set up on the Game files page."); return; }
-    TWRAP(F_REG, 16, 26, x, y + 78, 860, C_TEXT2, "The game is built on this PC from your own disc (USA, GMFE69). It takes a few minutes on a fast PC and up to an hour on a slow laptop, downloads the compiler once, and needs about 4 GB. Saves and settings are kept when you run it again.");
+    TWRAP(F_REG, 16, 26, x, y + 78, w, C_TEXT2, "The game is built on this PC from your own disc (USA, GMFE69). It takes a few minutes on a fast PC and up to an hour on a slow laptop, downloads the compiler once, and needs about 4 GB. Saves and settings are kept when you run it again.");
     ini_gets(g_cfg, g->id, "Disc", "", disc, sizeof disc); setup_dir(g, dir, sizeof dir);
     if (!disc[0]) read_line(dir, "disc.txt", disc, sizeof disc);
     { const char *d = disc; if ((unsigned char)d[0] == 0xEF && (unsigned char)d[1] == 0xBB) memmove(disc, d + 3, strlen(d + 3) + 1); }   /* (PowerShell's byte order mark) */
@@ -417,6 +425,7 @@ static void setup_page(void) {
     else if (button(602, x + w - 190, yy, 190, 54, upd ? "UPDATE" : setup_made(dir) && g->state == G_READY ? "RUN AGAIN" : "START SETUP", 1, disc[0] && !proc_running())) setup_start(g, disc, dir);
     if (su.on || su.done) {
         char lb[64]; snprintf(lb, sizeof lb, su.on ? "WORKING  ·  %d%%" : su.code ? "STOPPED  ·  %d%%" : "FINISHED", su.pct); eyebrow(x, yy + 4, lb);
+        if (su.on && su.left[0]) T(F_SEMI, 15, 0, x + w - 220 - TW(F_SEMI, 15, 0, su.left), yy + 2, C_PAPER, su.left);
         R(x, yy + 32, w - 220, 8, 4, HEX(0x12110d, 255)); if (su.pct > 0) RH(x, yy + 32, (w - 220) * su.pct / 100.f, 8, 4, acc2, acc);
         TWRAP(F_MONO, 12.5f, 20, x, yy + 54, w - 220, su.err[0] ? C_WARN : C_TEXT2, su.err[0] ? su.err : su.msg);
     } else if (upd) { char t[200]; if (v0[0]) snprintf(t, sizeof t, "This release is %s; your game was built from %s.", v1, v0); else snprintf(t, sizeof t, "The last setup didn't finish. Run it again to get %s.", v1); T(F_MED, 15, 0, x, yy + 18, C_WARN, t); }
@@ -552,14 +561,14 @@ static void sidebar(void) {
     for (int k = 0; k < 5; k++) { float a0 = -1.5708f + k * 1.2566f; gfx_line(C, X(ex + 19), X(ey + 20), X(ex + 19 + 8.5f * cosf(a0)), X(ey + 20 + 8.5f * sinf(a0)), 4.2f * S, acc); }
     gfx_circle(C, X(ex + 19), X(ey + 20), X(4), acc);
     T(F_SEMI, 19.5f, .4f, 26, 80, C_PAPER, "Honor Launcher");
-    T(F_REG, 12, 0, 26, 108, C_DIM, "native recomp · 0.3.0");
+    T(F_REG, 12, 0, 26, 108, C_DIM, "native recomp · 0.3.1");
     float y = 155;
     for (int i = 0; i < P_COUNT; i++) {
         if (i == P_SAVES) { gfx_line(C, X(22), X(y + 8), X(198), X(y + 8), 1, C_LINE); y += 18; }
         int on = i == g_page, hov = inside(16, y, 188, 39);
         if (on) { RH(16, y, 188, 39, 4, accd, alpha(accd, 200)); R(16, y, 3, 39, 0, acc); }
         else if (hov) R(16, y, 188, 39, 4, HEX(0xffffff, 10));
-        T(F_REG, 15, 0, 28, y + 10, on ? HEX(0xffffff, 255) : HEX(0xbdb39a, 255), page_names[i]);
+        T(F_REG, 15, 0, 28, y + 10, on ? HEX(0xffffff, 255) : HEX(0xddd4bd, 255), page_names[i]);
         if (hov) { hot_id = 100 + i; if (mclick) ui_set_page(i); }
         y += 42;
     }
@@ -623,6 +632,7 @@ void ui_init(const char *root, const char *data) {
     snprintf(g_cfg, sizeof g_cfg, "%s/honor.ini", g_data); snprintf(g_log, sizeof g_log, "%s/launcher.log", g_data);
     static const char *fn[F_COUNT] = { "Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf", "Inter-Bold.ttf", "JetBrainsMono-Regular.ttf" };
     for (int i = 0; i < F_COUNT; i++) { char p[PATHMAX + 64]; snprintf(p, sizeof p, "%s/fonts/%s", g_root, fn[i]); if (!font_load(i, p)) fprintf(stderr, "font missing: %s\n", p); }
+    text_size_load();
     games_init(g_data, g_cfg);
     make_default_bg();
     if (!g_games[0].install[0]) {   /* a new release unpacked beside an existing game: find that game */
@@ -662,7 +672,10 @@ int ui_frame(Image *canvas, float scale) {
     case P_SAVES: saves_page(); break;
     case P_SETUP: setup_page(); break;
     case P_FILES: files_page(); break;
-    case P_LAUNCHER: simple_page("LAUNCHER", "Launcher", "Honor Launcher starts the native PC versions of Medal of Honor games. Its own settings and the art pulled from your game files are kept in the hldata folder next to the launcher; the game's settings and saves are in the game folder.\n\nThis is an unofficial fan project, not affiliated with or endorsed by Electronic Arts or Nintendo. You need your own copy of each game."); break;
+    case P_LAUNCHER: {
+        static const Setting ts = { "Text size", "How large the launcher's text is", "Launcher", "TextSize", S_CHOICE, 1, 0, 3, 1, n_text };
+        setting_row(1300, 276, 300, LW - 276 - 56, &ts, &g_games[g_sel]); text_size_load();
+        simple_page("LAUNCHER", "Launcher", "Honor Launcher starts the native PC versions of Medal of Honor games. Its own settings and the art pulled from your game files are kept in the hldata folder next to the launcher; the game's settings and saves are in the game folder.\n\nThis is an unofficial fan project, not affiliated with or endorsed by Electronic Arts or Nintendo. You need your own copy of each game."); break; }
     case P_LOG: log_page(); break;
     }
     sidebar();

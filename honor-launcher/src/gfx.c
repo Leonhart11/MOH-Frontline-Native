@@ -41,6 +41,7 @@ static inline uint32_t sample(const Image *im, float u, float v) {   /* bilinear
     int x = (int)floorf(u), y = (int)floorf(v); float fx = u - x, fy = v - y;
     int x1 = x + 1, y1 = y + 1;
     if (x < 0) x = 0; if (y < 0) y = 0; if (x1 >= im->w) x1 = im->w - 1; if (y1 >= im->h) y1 = im->h - 1;
+    if (x1 < 0) x1 = 0; if (y1 < 0) y1 = 0;      /* (a tilted photo's soft edge reaches more than a pixel outside: this read before the picture and could crash) */
     if (x >= im->w) x = im->w - 1; if (y >= im->h) y = im->h - 1;
     uint32_t p[4] = { im->px[y * im->w + x], im->px[y * im->w + x1], im->px[y1 * im->w + x], im->px[y1 * im->w + x1] };
     float wt[4] = { (1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy };

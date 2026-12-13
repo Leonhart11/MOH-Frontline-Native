@@ -505,6 +505,7 @@ void menu_draw(void)
 {
     if (m_exit) { draw_exit_box(); return; }
     if (m_net) { if (!m_inited) menu_init(); draw_net_box(); return; }
+    { extern int host_scheme_pick(void); if (host_scheme_pick()) { gxr_ov_quad(1, 0, 0, 640, 480, 0, 0, 1, 1, 0x000000FF); return; } }   /* the GameCube controller-scheme pick, answered by itself */
     if (g_net) { if (!m_inited) menu_init(); draw_net_note(); draw_toast(); return; }
     if (!m_open) { if (!m_inited) menu_init(); draw_hint(); draw_exit_prompt(); draw_toast(); return; }
     gxr_ov_quad(1, 0, 0, 640, 480, 0, 0, 1, 1, 0x000000C0);

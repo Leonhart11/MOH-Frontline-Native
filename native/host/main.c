@@ -43,7 +43,7 @@ static void watch_dma(const char *who, u32 ram_off, u32 n);
 /* ---------------- time ---------------- */
 static int g_slice_break;
 static u64 g_turbo_until;           /* run unthrottled until then (memory card wait screens) */
-int g_menu_toggle; static u64 g_redirect_at, g_pick_at; static int g_redirect_n, g_pick_n; static int g_t_given; static int g_autopause; static u64 g_pause_seen; static float g_pitem[2][4]; static int g_psel; static float g_litem[4][4]; static int g_lsel; static u64 g_list_seen; static int g_ui_screen = -1;                  /* F1: the PC settings screen */
+int g_menu_toggle; static u64 g_redirect_at, g_pick_at; static int g_redirect_n; static int g_t_given; static int g_autopause; static u64 g_pause_seen; static float g_pitem[2][4]; static int g_psel; static float g_litem[4][4]; static int g_lsel; static u64 g_list_seen; static int g_ui_screen = -1;                  /* F1: the PC settings screen */
 static u64 g_menu_test;             /* headless: -menu <s> opens it */
 static u64 cycles;                 /* emulated CPU cycles (486 MHz) */
 #ifdef __linux__
@@ -540,7 +540,11 @@ static void si_collect(int sub)                                    /* the pads, 
         si_inh[0] |= 0x02000000u;                                  /* B: back out of the scheme screen */
         if (++g_redirect_n >= 4) { extern void menu_open_page(int); g_redirect_at = 0; g_redirect_n = 0; menu_open_page(-1); }
     }
-    if (g_pick_at && cycles >= g_pick_at) { si_inh[0] |= 0x01000000u; if (++g_pick_n >= 4) { g_pick_at = 0; g_pick_n = 0; } }
+    if (g_pick_at) {                                               /* the scheme screen: nobody sees it (menu_draw) or works it; A, A, ... until the game moves on */
+        si_inh[0] = 0x00808080u; si_inl[0] = 0x80800000u;
+        if (cycles > g_pick_at + 6ull * CPU_HZ) g_pick_at = 0;     /* (never stuck behind a black picture) */
+        else if (cycles >= g_pick_at && (cycles - g_pick_at) % (CPU_HZ / 4) < CPU_HZ / 10) si_inh[0] |= 0x01000000u;
+    }
     if (g_net) { np_exchange(sub); np = g_ns.total; }
     {   /* the pause menu's selection, as the game will see it: a fresh pause starts on CONTINUE */
         static u64 last_seen; static int lr_was;
@@ -1785,10 +1789,11 @@ static u64 g_player_frame;
 static int g_in_level;              /* the player has updated since the last front-end screen was loaded */
 void host_player_tick(void) { g_player_frame = vi_frame; g_ns_frames++; if (!g_in_level) { extern volatile int mohf_ws_off; g_in_level = 1; mohf_ws_off = 0; } }
 /* where the "PC SETTINGS" hint shows: 1 the pause menu (its items are drawn as text), 2 the main menu */
+int host_scheme_pick(void) { return g_pick_at != 0; }
 int host_hint_where(void)
 {
     if (vi_frame - g_pause_seen < 6) return 1;
-    if (g_ui_screen == 0 && (!g_player_frame || vi_frame - g_player_frame > 120)) return 2;
+    if (g_ui_screen == 0 && mem_read8(&cpu, 0x80195090u + 6408) && (!g_player_frame || vi_frame - g_player_frame > 120)) return 2;   /* (the shell is on: a level's own screens, as in the D-Day intro, are number 0 too) */
     return 0;
 }
 /* ---------------- the mouse in the game's own menus (input_win32.c) ----------------
@@ -2456,9 +2461,11 @@ void host_uilog(CPUState *c, int k)                 /* MOHF_UILOG=1: UIS calls w
     if (k == 4) { g_ui_screen = (int)c->gpr[5]; g_uis = c->gpr[3]; }   /* InternalLoadScreen: which shell screen (0 = the main menu), the UIS object */
     if (k == 4) { extern volatile int mohf_ws_off; g_in_level = 0; mohf_ws_off = 1; }
     /* the GameCube controller-scheme screens: Options > Controller (11) goes back at once and opens the PC button
-       settings instead; the scheme pick at a first new game (39) takes the default (the layout the PC bindings follow) */
+       settings instead; the scheme pick at a first new game (39: a choice, then a page showing it) takes the default (the
+       layout the PC bindings follow), unseen */
     if (k == 4 && c->gpr[5] == 11) g_redirect_at = cycles + CPU_HZ / 6;
-    if (k == 4 && c->gpr[5] == 39) g_pick_at = cycles + CPU_HZ / 3;   /* the front end: 4:3 (its screens and animations are 4:3) */
+    if (k == 4) g_pick_at = c->gpr[5] == 39 && !g_net ? cycles + CPU_HZ / 6 : 0;
+    if (k == 2 && c->gpr[6] != 39) g_pick_at = 0;
     if (k == 4) g_lsel = 0;                          /* a list starts on its first item */
     static int on = -1; if (on < 0) on = getenv("MOHF_UILOG") != NULL; if (!on) return;
     static const char *const nm[] = { "UISLoadScreen", "UISSetScreenActive", "ActivateScreen", "ActivateControl", "InternalLoadScreen", "UISProcessEvent" };

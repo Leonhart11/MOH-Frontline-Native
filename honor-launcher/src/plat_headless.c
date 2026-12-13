@@ -60,6 +60,13 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 80; i++) { usleep(50000); fake_ms += 50; ui_frame(&cv, scale); }
         snprintf(o2, sizeof o2, "%s/music_done.png", argv[3]); img_save_png(&cv, o2);
     }
+    if (getenv("HL_SETUPTEST")) {   /* press START SETUP with a stand-in setup (root/native/setup_test.sh), then open every page */
+        Event e = { EV_MOVE, 1449, 507 }; ui_set_page(6); ui_event(&e); ui_frame(&cv, scale);
+        e.type = EV_DOWN; ui_event(&e); e.type = EV_UP; ui_event(&e);
+        for (int i = 0; i < 60; i++) { ui_frame(&cv, scale); if (i == 12) { char o3[1200]; snprintf(o3, sizeof o3, "%s/setup_running.png", argv[3]); img_save_png(&cv, o3); } usleep(50000); fake_ms += 50; }
+        char o3[1200]; snprintf(o3, sizeof o3, "%s/setup_done.png", argv[3]); img_save_png(&cv, o3);
+        for (int p = 0; p < 10; p++) { ui_set_page(p); fake_ms += 7000; ui_frame(&cv, scale); }
+    }
     /* the planned-game look */
     ui_set_page(0); ui_select_game(1); ui_frame(&cv, scale);
     char o[1200]; snprintf(o, sizeof o, "%s/play_planned.png", argv[3]); img_save_png(&cv, o);

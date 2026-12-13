@@ -61,13 +61,14 @@ def write_build_id():
 
 def obj_of(src):
     return os.path.join(objdir, os.path.basename(os.path.dirname(src)) + "_" + os.path.basename(src)[:-2] + ".o")
-def build_one(args):
-    src, opt, is_host = args
+def fresh(src, is_host):
     o = obj_of(src)
     newest = max([os.path.getmtime(src)] + ([os.path.getmtime(d) for d in deps] if is_host else []) +
                  ([os.path.getmtime(os.path.join(objdir, "build_id.h"))] if os.path.basename(src) == "net.c" else []))
-    if os.path.exists(o) and os.path.getmtime(o) >= newest:
-        return o, None
+    return os.path.exists(o) and os.path.getmtime(o) >= newest
+def build_one(args):
+    src, opt, is_host = args
+    o = obj_of(src)
     r = subprocess.run([clang, opt, *([] if is_host else pgo), *common, "-c", src, "-o", o], capture_output=True, text=True)
     return o, (r.stderr if r.returncode else None)
 
@@ -101,14 +102,21 @@ if not os.path.exists(stamp) or open(stamp, encoding="utf8", errors="replace").r
 print("game code: %s%s" % (game_opt, " instrumented for a profile" if pgo_gen else (" with the profile " + prof) if pgo else " (no profile)"), flush=True)
 print("version %s, online id %s" % (version, write_build_id()), flush=True)
 jobs = [(s, game_opt, False) for s in game] + [(s, "-O2", True) for s in host]
-start = time.time(); objs = []; done = 0
+start = time.time(); objs = [obj_of(s) for s, _, _ in jobs]
+todo = [j for j in jobs if not fresh(j[0], j[2])]; size = {j[0]: os.path.getsize(j[0]) for j in todo}
+done = len(jobs) - len(todo); bytes_all = sum(size.values()); bytes_done = 0; shown = start
 print("compiling %d files (only changed ones; the first build takes several minutes)" % len(jobs), flush=True)
 with concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 4) as pool:
-    for o, err in pool.map(build_one, jobs):
+    work = {pool.submit(build_one, j): j[0] for j in todo}
+    for f in concurrent.futures.as_completed(work):
+        o, err = f.result()
         if err:
+            pool.shutdown(wait=False, cancel_futures=True)
             sys.exit("compile failed for %s:\n%s" % (o, err[-4000:]))
-        objs.append(o); done += 1
-        if done % 25 == 0: print("  %d/%d  %.0fs" % (done, len(jobs), time.time() - start), flush=True)
+        done += 1; bytes_done += size[work[f]]; now = time.time()
+        if now - shown >= 2 or done == len(jobs):      # "left": the seconds still to go, once there is enough to tell
+            left = "  left %.0f" % ((now - start) * (bytes_all - bytes_done) / bytes_done) if now - start >= 8 else ""
+            shown = now; print("  %d/%d  %.0fs%s" % (done, len(jobs), now - start, left), flush=True)
 rsp = os.path.join(objdir, "link.rsp")
 open(rsp, "w", encoding="utf8").write("\n".join('"%s"' % o.replace("\\", "/") for o in objs) + "\n")
 out = os.path.join(build, "mohf_native_pgogen.exe" if pgo_gen else "mohf_native.exe")

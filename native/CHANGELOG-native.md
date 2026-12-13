@@ -40,6 +40,14 @@ Status as of 2026-12-12. Everything up to the online work of 2026-12-13 00:49 UT
 
 ## Change log
 
+### 1.0.0-beta2 (2026-12-12)
+
+- Launcher: fixed an out-of-bounds read in `sample()` (gfx.c) when the Play page draws its tilted photos at less than about 1.6x scale; the likely cause of a crash on a player's PC at every start after setup.
+- Launcher: text size setting (Launcher page), brighter greys, the setup's time left.
+- Setup: shows the compiler download, continues a broken one, and estimates the time left.
+- The controller-scheme screens at a first new game are answered unseen (before, only the first of the two pages was).
+- The main menu's PC SETTINGS and EXIT TO DESKTOP hints no longer show over the D-Day intro.
+
 ### 1.0.0-beta1: release work (2026-12-12)
 
 - **Setup for the native version** (`native/setup_native.ps1`, `tools/Setup.cmd`, the Set up page in Honor Launcher): from the player's disc to a finished game, in a folder of its own. It includes the Gerritt fix. Run again, it does only what changed and leaves saves and settings alone.

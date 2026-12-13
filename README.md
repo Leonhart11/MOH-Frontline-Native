@@ -32,7 +32,7 @@ confirmed yet: a full playthrough of the campaign on this version, and an online
 
 1. Unpack the release zip into a folder of its own.
 2. Start `HonorLauncher.exe`. It opens on **Set up**.
-3. Choose your disc and press **START SETUP**. A fast PC needs a few minutes, a slow laptop up to an hour.
+3. Choose your disc and press **START SETUP**. The time left is shown while it works (the text size is on the Launcher page). A fast PC needs a few minutes, a slow laptop up to an hour.
 4. Press **DEPLOY** on the Play page.
 
 `Setup.cmd` does the same without the launcher. The game goes to `%LOCALAPPDATA%\MOHF-Native` unless you choose another

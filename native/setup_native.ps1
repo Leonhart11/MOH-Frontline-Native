@@ -30,9 +30,9 @@ $tools = "$Data\tools"; $dl = "$tools\downloads"; $game = "$Data\game"; $build =
 # Downloads are pinned and must match their SHA-256. (Every player gets the same compiler, so online play stays in step.)
 $Pins = @{
     llvm   = @{ Url = 'https://github.com/mstorsjo/llvm-mingw/releases/download/20260616/llvm-mingw-20260616-ucrt-x86_64.zip'
-                Sha = 'b9b68a4d276e16fa25802aaba458e4638f64b3884c290aaccdc2d87083b6ca35'; Dir = 'llvm-mingw' }
+                Sha = 'b9b68a4d276e16fa25802aaba458e4638f64b3884c290aaccdc2d87083b6ca35'; Dir = 'llvm-mingw'; What = 'the compiler'; Size = 187504083; From = 12; To = 18 }
     python = @{ Url = 'https://www.python.org/ftp/python/3.14.6/python-3.14.6-embed-amd64.zip'
-                Sha = 'df901e84a896ff1ee720ad03377e0c8d8c2244fda79808aeeaff6316df1cb75c'; Dir = 'python' }
+                Sha = 'df901e84a896ff1ee720ad03377e0c8d8c2244fda79808aeeaff6316df1cb75c'; Dir = 'python'; What = 'Python'; Size = 0; From = 10; To = 11 }
 }
 # Medal of Honor: Frontline, USA (GMFE69): the recompiled program and all the fixes are for this exact file.
 $GameId = 'GMFE69'
@@ -45,6 +45,14 @@ $log = "$Data\setup.log"
 Set-Content -LiteralPath $log -Value "setup $(Get-Date -Format s)" -Encoding UTF8
 function Say([string]$m) { Write-Host $m; Add-Content -LiteralPath $log -Value $m -Encoding UTF8 }
 function Pct([int]$p, [string]$m) { Say ('[{0,3}%] {1}' -f $p, $m) }
+# The time left, put after the message (the launcher shows it by itself). Before the compiler runs it can only be a guess
+# from the number of processor threads; from then on it is measured.
+$CompileGuess = 2000 / [Environment]::ProcessorCount
+function Left([double]$s) {
+    if ($s -lt 60) { return ' | less than a minute left' }
+    $m = [int][math]::Ceiling($s / 60)
+    if ($m -eq 1) { ' | about 1 minute left' } elseif ($m -lt 90) { " | about $m minutes left" } else { ' | about {0:N1} hours left' -f ($m / 60) }
+}
 function Fail([string]$m) { Say "error: $m"; exit 1 }
 trap { Fail "$($_.Exception.Message)" }
 # Native tools write to stderr; under 'Stop', PowerShell 5.1 would make that fatal.
@@ -60,14 +68,44 @@ function Remove-Game {
     if (Is-Link "$game\files") { [IO.Directory]::Delete("$game\files", $false) }
     if (Test-Path -LiteralPath $game) { Remove-Item -LiteralPath $game -Recurse -Force }
 }
+# Downloads a file showing how far it is, and goes on where a broken download stopped. Windows' own curl does the work (it
+# gives up on a connection that stands still for a minute); PowerShell's downloader is the fallback.
+function Get-File($p, [string]$zip) {
+    if ((Test-Path -LiteralPath $zip) -and (Sha $zip) -eq $p.Sha) { return }
+    $curl = "$env:SystemRoot\System32\curl.exe"
+    if (Test-Path -LiteralPath $curl) {
+        for ($try = 1; $try -le 5; $try++) {
+            $c = Start-Process $curl -ArgumentList "-q -L --fail -sS --connect-timeout 30 --speed-limit 1000 --speed-time 60 -C - -o `"$zip`" $($p.Url)" -NoNewWindow -PassThru
+            $null = $c.Handle                         # (or ExitCode stays empty)
+            $shown = -1; $n0 = -1; $clock = [Diagnostics.Stopwatch]::StartNew()
+            while (-not $c.WaitForExit(1000)) {
+                $n = if (Test-Path -LiteralPath $zip) { (Get-Item -LiteralPath $zip).Length } else { 0 }
+                if ($n0 -lt 0) { $n0 = $n; $clock.Restart() }
+                if ($n -eq $shown) { continue }; $shown = $n
+                $eta = ''
+                if ($p.Size -and $clock.Elapsed.TotalSeconds -ge 3 -and $n -gt $n0) { $eta = Left (($p.Size - $n) * $clock.Elapsed.TotalSeconds / ($n - $n0) + 60 + $CompileGuess) }
+                $at = $p.From; $of = ''
+                if ($p.Size) { $at += [int][math]::Floor(($p.To - $p.From) * [math]::Min(1.0, $n / $p.Size)); $of = ' of {0:N0}' -f ($p.Size / 1e6) }
+                Write-Host ('[{0,3}%] Downloading {1}: {2:N0}{3} MB{4}' -f $at, $p.What, ($n / 1e6), $of, $eta)
+            }
+            if ($c.ExitCode -eq 0) { return }
+            Say "download stopped (curl $($c.ExitCode)), try $try of 5"
+            if ($c.ExitCode -in 22, 33) { Remove-Item -LiteralPath $zip -ErrorAction SilentlyContinue }     # can't be continued: from the start
+            Start-Sleep 3
+        }
+    }
+    Pct $p.From "Downloading $($p.What) another way (no progress is shown, it can take several minutes)"
+    try { Invoke-WebRequest $p.Url -OutFile $zip -UseBasicParsing } catch { Fail "Could not download $($p.Url). Check the internet connection, VPN and antivirus, then start the setup again." }
+}
 # Downloads one pinned zip, checks it and unpacks it into tools\<Dir> (once: a marker records the checksum).
 function Get-Pinned([string]$key) {
     $p = $Pins[$key]; $dest = "$tools\$($p.Dir)"; $marker = "$dest\.pinned"
     if ((Text $marker) -eq $p.Sha) { return $dest }
     New-Item -ItemType Directory -Force -Path $dl | Out-Null
     $zip = "$dl\$key.zip"
-    try { Invoke-WebRequest $p.Url -OutFile $zip -UseBasicParsing } catch { Fail "Could not download $($p.Url). Check the internet connection and try again." }
+    Get-File $p $zip
     if ((Sha $zip) -ne $p.Sha) { Remove-Item -LiteralPath $zip; Fail "The download of $($p.Url) failed its checksum. Try again." }
+    Pct $p.To "Unpacking $($p.What) (can take a few minutes when antivirus checks every file)$(if ($p.Size) { Left (60 + $CompileGuess) })"
     $tmp = "$dl\$key.x"
     foreach ($d in $dest, $tmp) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
@@ -151,7 +189,7 @@ Set-Content -LiteralPath $discFile -Value $Disc -Encoding UTF8
 # ---------------------------------------------------------------- tools and the game program
 Pct 10 'Getting Python (about 10 MB, the first time only)'
 $python = "$(Get-Pinned 'python')\python.exe"
-Pct 12 'Getting the compiler (about 200 MB to download, the first time only)'
+Pct 12 'Getting the compiler (188 MB to download, the first time only)'
 $llvm = Get-Pinned 'llvm'
 if (-not (Test-Path -LiteralPath "$llvm\bin\clang.exe")) { Fail "The compiler is incomplete: $llvm\bin\clang.exe is missing." }
 
@@ -188,11 +226,11 @@ if ($Rebuild -or (Text $kitStamp) -ne $key -or -not (Test-Path -LiteralPath "$bu
 }
 
 # ---------------------------------------------------------------- compile
-Pct 25 'Compiling the game (the long part: a few minutes on a fast PC, up to an hour on a slow laptop)'
+Pct 25 "Compiling the game (the long part)$(Left $CompileGuess)"
 Remove-Item -LiteralPath "$Data\version.txt" -ErrorAction SilentlyContinue
 foreach ($v in 'MOHF_PGO_GEN', 'MOHF_PGO', 'MOHF_GAME_OPT', 'MOHF_MARCH', 'MOHF_LTO', 'MOHF_CONSOLE') { Remove-Item -LiteralPath "Env:$v" -ErrorAction SilentlyContinue }
 Native { & $python "$native\build_native.py" $Data 2>&1 | ForEach-Object {
-    if ("$_" -match '^\s+(\d+)/(\d+)\s') { Pct (25 + [int](73 * [int]$Matches[1] / [int]$Matches[2])) "Compiling the game: $($Matches[1]) of $($Matches[2]) files" } else { Say "$_" } } }
+    if ("$_" -match '^\s+(\d+)/(\d+)\s+\S+(?:\s+left (\d+))?') { $eta = if ($Matches[3]) { Left ([double]$Matches[3] + 5) } else { '' }; Pct (25 + [int](73 * [int]$Matches[1] / [int]$Matches[2])) "Compiling the game: $($Matches[1]) of $($Matches[2]) files$eta" } else { Say "$_" } } }
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe)) { Fail "The game did not compile. Details: $log" }
 Set-Content -LiteralPath "$Data\version.txt" -Value $version
 Pct 100 'Setup is complete. The game is ready to play.'
